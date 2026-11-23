@@ -1,0 +1,26 @@
+services:
+  banque:
+    build: .
+    image: banque:latest
+    container_name: banque
+    restart: unless-stopped
+
+    # Exécute le conteneur avec VOTRE utilisateur pour pouvoir écrire dans ./data (volume monté).
+    # Si besoin : PUID=$(id -u) PGID=$(id -g) docker compose up -d --build
+    user: "${PUID:-1000}:${PGID:-1000}"
+
+    ports:
+      - "8000:8000"          # derrière un reverse proxy : remplacer par `expose: ["8000"]`
+
+    environment:
+      TZ: Europe/Paris
+      # Passer à "true" dès que l'application est servie en HTTPS (cookie de session « Secure »).
+      COOKIE_SECURE: "false"
+      SESSION_TTL_DAYS: "30"
+      # IP autorisées à fournir X-Forwarded-For (vraie IP client pour l'anti brute-force).
+      # Restreindre à l'IP de votre reverse proxy si le port 8000 est exposé directement.
+      FORWARDED_ALLOW_IPS: "*"
+
+    volumes:
+      # Contient banque.db. Pour migrer : y déposer l'ancien banque_data.json (ou monter l'ancien dossier data/).
+      - ./data:/data
