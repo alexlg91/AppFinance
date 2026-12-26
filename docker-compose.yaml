@@ -1,7 +1,9 @@
 services:
   banque:
     build: .
-    image: banque:latest
+    # Toujours reconstruire l'image à partir du code présent : sinon Docker relance l'ancienne version après une mise à jour.
+    pull_policy: build
+    image: banque:v3
     container_name: banque
     restart: unless-stopped
 
