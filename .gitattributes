@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.exe binary
+*.pyd binary
+*.dll binary
+*.pyz binary
+*.pkg binary
+*.pyc binary
+*.zip binary
+*.gz binary
+*.parquet binary
+build/** -text
+dist/** -text
