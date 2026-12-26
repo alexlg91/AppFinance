@@ -6,6 +6,7 @@ import { createDashboard } from './dashboard.js';
 import { createTransactions } from './transactions.js';
 import { createSettings } from './settings.js';
 import { createSimulator } from './simulator.js';
+import { createLock } from './lock.js';
 
 const $ = (selector) => document.querySelector(selector);
 const TABS = ['dashboard', 'transactions', 'settings'];
@@ -81,13 +82,22 @@ function buildViews() {
     settings: createSettings($('#view-settings'), { simulator, onAuthChanged: updateIdentity }),
   };
 
+  // Le volet des dépenses habituelles commence sous la barre supérieure, dont la hauteur varie avec la largeur de l'écran.
+  const topbar = $('.topbar');
+  new ResizeObserver(() => document.documentElement.style.setProperty('--topbar-h', `${topbar.offsetHeight}px`)).observe(topbar);
+
   for (const tab of TABS) $(`[data-tab="${tab}"]`).addEventListener('click', () => { location.hash = tab; });
   window.addEventListener('hashchange', () => switchTab(tabFromHash()));
 
-  $('#btn-lock').addEventListener('click', async () => {
-    try { await api.logout(); } finally { location.reload(); }   // recharger efface toutes les données de la mémoire
-  
+  const lock = createLock({
+    isProtected: () => state.protected,
+    minutes: () => state.lockMinutes,
+    onLocked: (manual) => {
+      if (manual) return;
+      try { sessionStorage.setItem(EXPIRED, 'inactivite'); } catch { /* stockage indisponible */ }
+    },
   });
+  $('#btn-lock').addEventListener('click', () => lock.lock({ manual: true }));
   $('#btn-theme').addEventListener('click', () => {
     const dark = document.documentElement.dataset.theme !== 'dark';
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -110,9 +120,12 @@ async function start() {
 (async function boot() {
   try {
     const status = await api.status();
-    let expired = false;
-    try { expired = sessionStorage.getItem(EXPIRED) === '1'; sessionStorage.removeItem(EXPIRED); } catch { /* stockage indisponible */ }
-    if (status.password_enabled && !status.authenticated) showLogin(expired ? 'Session expirée : reconnectez-vous.' : '');
+    let expired = null;
+    try { expired = sessionStorage.getItem(EXPIRED); sessionStorage.removeItem(EXPIRED); } catch { /* stockage indisponible */ }
+    if (status.password_enabled && !status.authenticated) {
+      showLogin(expired === 'inactivite' ? 'Verrouillé après une période d’inactivité : saisissez votre mot de passe.'
+        : expired ? 'Session expirée : reconnectez-vous.' : '');
+    }
     else await start();
   } catch (err) {
     document.body.prepend(h('p', { class: 'form-error', style: { padding: '1rem' } }, errorMessage(err)));

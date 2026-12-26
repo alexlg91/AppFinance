@@ -1,4 +1,4 @@
-"""Accès SQLite : schéma v2 (multi-utilisateurs), mise à niveau depuis la v1, initialisation,
+"""Accès SQLite : schéma v3 (multi-utilisateurs, dépenses habituelles, verrouillage), mises à niveau, initialisation,
 et chiffrement de la base au repos (SQLCipher, AES-256) lorsqu'une clé est configurée."""
 import hashlib
 import logging
@@ -32,7 +32,7 @@ OLD_SUFFIX = ".plain-to-delete"           # ancienne copie en clair, avant effac
 WRONG_KEY = ("Impossible d'ouvrir la base : clé de chiffrement incorrecte (ou base non chiffrée). "
              "Vérifiez DB_KEY_FILE / DB_KEY : c'est la clé qui a servi à chiffrer cette base.")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 T_META = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL DEFAULT '',
     is_admin      INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    lock_minutes  INTEGER NOT NULL DEFAULT 5             -- verrouillage après N minutes d'inactivité
 )"""
 
 # Toutes les données métier appartiennent à un utilisateur (isolation stricte, suppression en cascade).
@@ -89,7 +90,20 @@ T_SESSIONS = """
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    last_activity INTEGER NOT NULL DEFAULT 0      -- dernière activité réelle (0 : jamais, donc verrouillée)
+)"""
+
+# Modèles de dépenses habituelles : glissés sur un mois, ils y créent une « Sortie ».
+T_RECURRING = """
+CREATE TABLE IF NOT EXISTS recurring (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    category     TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    day          INTEGER NOT NULL CHECK (day BETWEEN 1 AND 31)
 )"""
 
 INDEXES = [
@@ -97,9 +111,10 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_tx_user_account ON transactions(user_id, type, account)",
     "CREATE INDEX IF NOT EXISTS idx_tx_user_target  ON transactions(user_id, type, target_account)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_user   ON sessions(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_recurring_user  ON recurring(user_id)",
 ]
 
-TABLES = [T_META, T_USERS, T_ACCOUNTS, T_CATEGORIES, T_TRANSACTIONS, T_SESSIONS]
+TABLES = [T_META, T_USERS, T_ACCOUNTS, T_CATEGORIES, T_TRANSACTIONS, T_SESSIONS, T_RECURRING]
 SYSTEM_CATEGORY_POSITION = 10_000
 
 
@@ -335,14 +350,14 @@ def open_backup_target(path, key: str | None):
     return target
 
 
-def _upgrade_v1_to_v2(conn: sqlite3.Connection, backup_dir: Path | None, key: str | None = None) -> None:
-    """v1 (un seul utilisateur implicite) -> v2 : toutes les données passent à l'utilisateur « Admin ».
+def _upgrade_v1(conn: sqlite3.Connection, backup_dir: Path | None, key: str | None = None) -> None:
+    """v1 (un seul utilisateur implicite) -> schéma actuel : toutes les données passent à l'utilisateur « Admin ».
 
     - copie de sauvegarde `banque.v1.bak.db` AVANT toute modification ;
     - transaction unique : en cas d'erreur, rollback complet et l'application refuse de démarrer ;
     - IDs de transactions, ordre des comptes/catégories et mot de passe conservés ; les sessions v1 sont abandonnées.
     """
-    log.warning("Mise à niveau de la base v1 -> v2 (multi-utilisateurs)…")
+    log.warning("Mise à niveau de la base v1 (multi-utilisateurs)…")
     if backup_dir is not None:
         backup = open_backup_target(Path(backup_dir) / "banque.v1.bak.db", key)
         try:
@@ -383,6 +398,36 @@ def _upgrade_v1_to_v2(conn: sqlite3.Connection, backup_dir: Path | None, key: st
     log.warning("Mise à niveau terminée : vos données appartiennent à l'utilisateur « %s ».", C.DEFAULT_ADMIN_USERNAME)
 
 
+def _upgrade_v2_to_v3(conn: sqlite3.Connection, backup_dir: Path | None, key: str | None = None) -> None:
+    """v2 -> v3 : ajoute les dépenses habituelles et le verrouillage après inactivité. Aucune donnée existante n'est modifiée.
+
+    - copie de sauvegarde `banque.v2.bak.db` AVANT toute modification (chiffrée si une clé est configurée) ;
+    - transaction unique : en cas d'erreur, rollback complet et l'application refuse de démarrer ;
+    - les sessions ouvertes n'ont pas d'activité connue : le mot de passe est redemandé une fois.
+    """
+    log.warning("Mise à niveau de la base v2 -> v3 (dépenses habituelles, verrouillage automatique)…")
+    if backup_dir is not None:
+        backup = open_backup_target(Path(backup_dir) / "banque.v2.bak.db", key)
+        try:
+            conn.backup(backup)
+        finally:
+            backup.close()
+    conn.commit()
+    try:
+        conn.execute("BEGIN")
+        conn.execute("ALTER TABLE users ADD COLUMN lock_minutes INTEGER NOT NULL DEFAULT 5")
+        conn.execute("ALTER TABLE sessions ADD COLUMN last_activity INTEGER NOT NULL DEFAULT 0")
+        conn.execute(T_RECURRING)
+        for index in INDEXES:
+            conn.execute(index)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    log.warning("Mise à niveau v3 terminée.")
+
+
 def bootstrap_database(conn: sqlite3.Connection, legacy_json: Path | None = None,
                        backup_dir: Path | None = None, key: str | None = None) -> None:
     """Crée / met à niveau le schéma et, au tout premier démarrage uniquement, importe `banque_data.json`.
@@ -394,9 +439,11 @@ def bootstrap_database(conn: sqlite3.Connection, legacy_json: Path | None = None
     from . import migration  # import local : évite l'import circulaire
 
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version < SCHEMA_VERSION:
+    if version == 2:
+        _upgrade_v2_to_v3(conn, backup_dir, key)
+    elif version < 2:
         if _table_exists(conn, "transactions"):          # base créée par la v1 de l'application
-            _upgrade_v1_to_v2(conn, backup_dir, key)
+            _upgrade_v1(conn, backup_dir, key)
         else:                                            # base neuve
             with conn:
                 for statement in (*TABLES, *INDEXES):

@@ -49,12 +49,25 @@ export function createSettings(root, { simulator, onAuthChanged }) {
       },
     }, pwd, h('button', { class: 'btn primary', type: 'submit' }, label));
 
+    // Verrouillage après inactivité : n'a de sens que si un mot de passe protège l'accès.
+    const minutes = h('input', { type: 'number', min: '1', max: '120', step: '1', required: true, value: String(state.lockMinutes), 'aria-label': 'Délai de verrouillage en minutes', style: { width: '6rem' } });
+    const lockForm = () => h('form', {
+      class: 'inline', style: { marginTop: '.7rem' },
+      onSubmit: async (e) => {
+        e.preventDefault();
+        const res = await run(() => api.setLockMinutes(parseInt(minutes.value, 10)), 'Délai de verrouillage enregistré.');
+        if (res) { state.lockMinutes = res.lock_minutes; render(); }
+      },
+    }, h('span', null, '⏱️ Verrouiller après'), minutes, h('span', null, 'minute(s) d’inactivité'),
+      h('button', { class: 'btn', type: 'submit' }, 'Enregistrer le délai'));
+
     // Plusieurs utilisateurs : la connexion est obligatoire, on peut seulement changer son mot de passe.
     if (state.usersCount > 1) {
       return h('section', { class: 'panel' },
         h('h3', null, '🔒 Mon mot de passe'),
         h('p', { class: 'muted', style: { margin: 0 } }, `Connecté en tant que « ${state.user.username} ». Changer le mot de passe vous déconnecte de vos autres appareils.`),
-        save('💾 Changer mon mot de passe', 'Mot de passe mis à jour (haché en SHA-256).'));
+        save('💾 Changer mon mot de passe', 'Mot de passe mis à jour (haché en SHA-256).'),
+        lockForm());
     }
 
     const has = state.user.has_password;
@@ -64,6 +77,7 @@ export function createSettings(root, { simulator, onAuthChanged }) {
       h('h3', null, '🔒 Sécurité & mot de passe'),
       h('label', { class: 'inline' }, box, 'Activer la protection par mot de passe au lancement'),
       checked && save('💾 Enregistrer le mot de passe', 'Mot de passe mis à jour (haché en SHA-256).'),
+      checked && has && lockForm(),
       !checked && has && h('div', { style: { marginTop: '.7rem' } },
         h('button', {
           class: 'btn', type: 'button',

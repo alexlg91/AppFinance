@@ -4,13 +4,13 @@ import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // logic.js est servi comme module ES par le navigateur ; Node exige l'extension .mjs → copie temporaire.
 const here = dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(join(tmpdir(), 'logic-'));
 copyFileSync(join(here, '../app/static/js/logic.js'), join(tmp, 'logic.mjs'));
-const L = await import(join(tmp, 'logic.mjs'));
+const L = await import(pathToFileURL(join(tmp, 'logic.mjs')).href);
 
 const T = [
   { id: 1, date: '2026-01-05', type: 'Sortie', account: 'Courant', target_account: null, category: 'Course', name: 'Café Lidl', amount: 59.9 },
@@ -80,4 +80,20 @@ test('couleurs de compte (règles d’origine) et dates', () => {
   assert.equal(L.fmtDate('2026-03-07'), '07/03/2026');
   assert.equal(L.todayISO(new Date(2026, 10, 21)), '2026-11-21');
   assert.match(L.shade(5, 10, 'red'), /^rgba\(220, 38, 38, 0\.50\)$/);
+});
+
+test('dépenses habituelles : mois courant et suivant, nombre de transactions', () => {
+  assert.deepEqual(L.upcomingMonths(new Date(2026, 11, 31)), [{ year: 2026, month: 12 }, { year: 2027, month: 1 }]);
+  assert.equal(L.countInMonth(T, 2026, 1), 2);
+  assert.equal(L.countInMonth(T, 2026, 12), 0);
+});
+
+test('verrouillage : échéance prioritaire, activité signalée sans excès', () => {
+  const MIN = 60000;
+  assert.equal(L.lockAction(5 * MIN - 1, 0, 0, 5), null, 'aucune activité : rien à signaler');
+  assert.equal(L.lockAction(5 * MIN, 0, 0, 5), 'lock');
+  assert.equal(L.lockAction(19000, 18000, 0, 5), null);
+  assert.equal(L.lockAction(20000, 18000, 0, 5), 'signal', 'signal différé : la dernière activité finit par être transmise');
+  assert.equal(L.lockAction(15000, 14000, 0, 1), 'signal', 'délai court : signal plus fréquent');
+  assert.equal(L.lockAction(10 * 60 * MIN, 19000, 0, 5), 'lock', 'réveil après une veille');
 });

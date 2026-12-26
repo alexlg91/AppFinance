@@ -112,6 +112,8 @@
    "amount": 2000.0
   }
  ],
+ "recurring": [],
+ "lock_minutes": 5,
  "password_enabled": true,
  "user": {
   "id": 1,

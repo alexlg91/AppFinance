@@ -139,7 +139,7 @@ class EncryptionTests(unittest.TestCase):
         conn = db.connect(self.path, self.key)
         db.bootstrap_database(conn, None, key=self.key)
         self.assertEqual(payloads(conn), before)                   # soldes, transactions, catégories, utilisateurs : identiques
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
         self.assertEqual(security.validate_session(conn, token, 3600)[0], admin)       # sessions et mots de passe conservés
         self.assertEqual(security.verify_password("alicepw", services.find_user(conn, "Alice-Martin")["password_hash"]), (True, False))
         new = services.create_transaction(conn, admin, {"date": dt.date(2026, 5, 1), "type": "Sortie",

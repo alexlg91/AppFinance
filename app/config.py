@@ -65,6 +65,10 @@ class Settings:
         return self.data_dir / "banque.v1.bak.db"
 
     @property
+    def v2_backup_path(self) -> Path:
+        return self.data_dir / "banque.v2.bak.db"
+
+    @property
     def legacy_json_path(self) -> Path:
         # Même nom/dossier que l'ancienne appli : monter l'ancien dossier `data/` suffit.
         return self.data_dir / "banque_data.json"

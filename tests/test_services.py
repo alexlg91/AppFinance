@@ -153,6 +153,7 @@ class PasswordTests(unittest.TestCase):
         self.assertEqual(security.hash_password("motdepasse"), legacy_hash)
         self.assertEqual(security.verify_password("motdepasse", legacy_hash), (True, False))
         self.assertEqual(security.verify_password("Motdepasse", legacy_hash), (False, False))
+        self.assertEqual(security.verify_password(legacy_hash, legacy_hash), (False, False))   # l'empreinte volée n'ouvre rien
         self.assertEqual(security.verify_password("é€ü", security.hash_password("é€ü")), (True, False))
 
     def test_empty_stored_never_matches(self):
@@ -362,6 +363,39 @@ class SessionTests(unittest.TestCase):
         self.conn.execute("UPDATE sessions SET expires_at = ?", (int(time.time()) - 1,))
         self.conn.commit()
         self.assertEqual(security.validate_session(self.conn, token, 3600), (None, False))
+
+    def _idle(self, seconds):
+        self.conn.execute("UPDATE sessions SET last_activity = ?", (int(time.time()) - seconds,))
+        self.conn.commit()
+
+    def test_inactivity_locks_and_a_late_request_does_not_revive_the_session(self):
+        self.assertEqual(services.get_lock_minutes(self.conn, self.uid), 5)                    # valeur par défaut
+        token = security.create_session(self.conn, self.uid, 3600)
+        self._idle(295)
+        self.assertEqual(security.validate_session(self.conn, token, 3600)[0], self.uid)       # activité : délai relancé
+        self.assertLess(time.time() - self.conn.execute("SELECT last_activity FROM sessions").fetchone()[0], 5)
+        self._idle(300)
+        for _ in range(2):
+            self.assertEqual(security.validate_session(self.conn, token, 3600), (None, False))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+
+    def test_status_checks_do_not_count_as_activity(self):
+        token = security.create_session(self.conn, self.uid, 3600)
+        self._idle(200)
+        self.assertEqual(security.validate_session(self.conn, token, 3600, touch=False)[0], self.uid)
+        self.assertGreaterEqual(time.time() - self.conn.execute("SELECT last_activity FROM sessions").fetchone()[0], 200)
+        self._idle(301)
+        self.assertEqual(security.validate_session(self.conn, token, 3600, touch=False)[0], None)
+
+    def test_lock_delay_is_adjustable_and_bounded(self):
+        token = security.create_session(self.conn, self.uid, 3600)
+        services.set_lock_minutes(self.conn, self.uid, 30)
+        self._idle(1000)
+        self.assertEqual(security.validate_session(self.conn, token, 3600)[0], self.uid)
+        for bad in (0, 121, -1, True, "5", None):
+            with self.assertRaises(services.ServiceError):
+                services.set_lock_minutes(self.conn, self.uid, bad)
+        self.assertEqual(services.get_lock_minutes(self.conn, self.uid), 30)
 
     def test_sessions_are_revoked_per_user(self):
         other = db.create_user_row(self.conn, "Autre", security.hash_password("x"))
@@ -583,6 +617,146 @@ def open_v1(path: Path):
     return db.connect(path / "banque.db", KEY)
 
 
+class RecurringTests(unittest.TestCase):
+    """Dépenses habituelles : modèles, ajout à un mois, isolation entre utilisateurs."""
+
+    def setUp(self):
+        self.tmp, self.conn = fresh_db(None)
+        self.uid = uid_of(self.conn)
+        self.data = {"name": " Loyer ", "amount": 650.5, "category": "Appartement", "account": "Compte Courant", "day": 31}
+        self.rec = services.create_recurring(self.conn, self.uid, self.data)[0]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_crud_persists(self):
+        self.assertEqual(self.rec, {**self.data, "id": 1, "name": "Loyer"})
+        conn2 = db.connect(self.tmp.name + "/banque.db", KEY)
+        self.assertEqual(services.list_recurring(conn2, self.uid), [self.rec])
+        conn2.close()
+        changed = services.update_recurring(self.conn, self.uid, 1, {**self.data, "amount": 700, "day": 5})
+        self.assertEqual((changed[0]["amount"], changed[0]["day"]), (700.0, 5))
+        self.assertEqual(services.delete_recurring(self.conn, self.uid, 1), [])
+        with self.assertRaises(services.ServiceError):
+            services.delete_recurring(self.conn, self.uid, 1)
+
+    def test_validation(self):
+        for bad in ({"name": "  "}, {"amount": 0}, {"amount": "x"}, {"day": 0}, {"day": 32}, {"account": "?"},
+                    {"category": "?"}, {"category": "Virement interne"}):
+            with self.assertRaises(services.ServiceError, msg=str(bad)):
+                services.create_recurring(self.conn, self.uid, {**self.data, **bad})
+        self.assertEqual(len(services.list_recurring(self.conn, self.uid)), 1)
+
+    def test_apply_creates_exactly_one_expense_on_an_existing_day(self):
+        for year, month, expected in ((2026, 2, "2026-02-28"), (2028, 2, "2028-02-29"), (2026, 4, "2026-04-30"), (2026, 12, "2026-12-31")):
+            tx, duplicate = services.apply_recurring(self.conn, self.uid, 1, year, month)
+            self.assertEqual((tx["date"], duplicate), (expected, False))
+            self.assertEqual((tx["type"], tx["name"], tx["amount"], tx["account"], tx["category"], tx["target_account"]),
+                             ("Sortie", "Loyer", 650.5, "Compte Courant", "Appartement", None))
+        self.assertEqual(len(services.list_transactions(self.conn, self.uid)), 4)
+        self.assertEqual(services.compute_balances(self.conn, self.uid)["Compte Courant"], -4 * 65050)
+        self.assertEqual(services.list_recurring(self.conn, self.uid), [self.rec])             # modèle inchangé
+
+    def test_duplicate_is_reported_but_not_blocked(self):
+        base = {"date": dt.date(2026, 5, 2), "account": "Compte Courant", "category": "Appartement", "amount": 1}
+        services.create_transaction(self.conn, self.uid, {**base, "type": "Entrée", "name": "Loyer"})
+        self.assertFalse(services.apply_recurring(self.conn, self.uid, 1, 2026, 5)[1])         # une Entrée n'est pas un doublon
+        self.assertTrue(services.apply_recurring(self.conn, self.uid, 1, 2026, 5)[1])
+        self.assertFalse(services.apply_recurring(self.conn, self.uid, 1, 2026, 6)[1])         # autre mois
+        services.create_transaction(self.conn, self.uid, {**base, "date": dt.date(2026, 7, 1), "type": "Sortie", "name": "LOYER"})
+        self.assertTrue(services.apply_recurring(self.conn, self.uid, 1, 2026, 7)[1])          # casse ignorée
+
+    def test_deleted_account_or_category_is_refused_with_a_clear_message(self):
+        services.delete_account(self.conn, self.uid, "Compte Courant")
+        with self.assertRaises(services.ServiceError) as e:
+            services.apply_recurring(self.conn, self.uid, 1, 2026, 5)
+        self.assertIn("n'existe plus", e.exception.message)
+        self.assertEqual(services.list_transactions(self.conn, self.uid), [])
+
+    def test_isolation_and_user_deletion(self):
+        services.set_password(self.conn, self.uid, True, "adminpw")
+        services.create_user(self.conn, self.uid, "Alice", "alicepw")
+        alice = uid_of(self.conn, "Alice")
+        self.assertEqual(services.list_recurring(self.conn, alice), [])
+        for action in (lambda: services.apply_recurring(self.conn, alice, 1, 2026, 5),
+                       lambda: services.update_recurring(self.conn, alice, 1, self.data),
+                       lambda: services.delete_recurring(self.conn, alice, 1)):
+            with self.assertRaises(services.ServiceError) as e:
+                action()
+            self.assertEqual(e.exception.status, 404)
+        services.create_recurring(self.conn, alice, self.data)
+        services.delete_user(self.conn, self.uid, alice)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM recurring").fetchone()[0], 1)
+
+
+V2_SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE accounts (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    position INTEGER NOT NULL, initial_cents INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, name));
+CREATE TABLE categories (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    position INTEGER NOT NULL, color TEXT NOT NULL, system INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, name));
+CREATE TABLE transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    date TEXT NOT NULL, type TEXT NOT NULL CHECK (type IN ('Entrée', 'Sortie', 'Transfert')), account TEXT NOT NULL,
+    target_account TEXT, category TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', amount_cents INTEGER NOT NULL);
+CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL);
+INSERT INTO meta VALUES ('initialized', '1');
+INSERT INTO users(username, password_hash, is_admin) VALUES ('Admin', 'HASH', 1), ('Alice', 'HASH', 0);
+INSERT INTO accounts VALUES (1, 'Compte Courant', 0, 10050), (2, 'Livret A', 0, 500);
+INSERT INTO categories VALUES (1, 'Course', 0, '#14B8A6', 0), (1, 'Virement interne', 10000, '#6B7280', 1), (2, 'Course', 0, '#123456', 0);
+INSERT INTO transactions VALUES (3, 1, '2026-01-06', 'Sortie', 'Compte Courant', NULL, 'Course', 'Lidl', 5990),
+    (7, 2, '2026-01-07', 'Entrée', 'Livret A', NULL, 'Course', 'Don', 100);
+INSERT INTO sessions VALUES ('ancienne', 1, 9999999999);
+PRAGMA user_version = 2;
+"""
+
+
+class UpgradeFromV2Tests(unittest.TestCase):
+    """Base v2 (avant dépenses habituelles et verrouillage) : tout est conservé."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name)
+        self.conn = db.connect(self.path / "banque.db", KEY)
+        self.conn.executescript(V2_SCHEMA.replace("HASH", security.hash_password("pw")))
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def dump(self, conn):
+        return {t: [tuple(r) for r in conn.execute(f"SELECT {cols} FROM {t} ORDER BY 1, 2")] for t, cols in (
+            ("users", "id, username, password_hash, is_admin, created_at"), ("accounts", "*"), ("transactions", "*"))}
+
+    def test_upgrade_keeps_everything_and_writes_a_backup(self):
+        before = self.dump(self.conn)
+        for _ in range(2):                                                                       # idempotent au redémarrage
+            db.bootstrap_database(self.conn, None, backup_dir=self.path, key=KEY)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.dump(self.conn), before)
+        self.assertEqual((services.list_recurring(self.conn, 1), services.get_lock_minutes(self.conn, 2)), ([], 5))
+        self.assertEqual(self.conn.execute("SELECT last_activity FROM sessions").fetchone()[0], 0)  # mot de passe redemandé
+        rec = services.create_recurring(self.conn, 1, {"name": "x", "amount": 1, "category": "Course", "account": "Compte Courant", "day": 1})
+        self.assertEqual(services.apply_recurring(self.conn, 1, rec[0]["id"], 2026, 2)[0]["id"], 8)
+        backup = db.connect(self.path / "banque.v2.bak.db", KEY)
+        self.assertEqual(backup.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(self.dump(backup), before)
+        backup.close()
+
+    def test_failed_upgrade_rolls_back_completely(self):
+        self.conn.execute("DROP TABLE sessions")
+        self.conn.commit()
+        before = self.dump(self.conn)
+        with self.assertRaises(db.OPERATIONAL_ERRORS):
+            db.bootstrap_database(self.conn, None, backup_dir=self.path, key=KEY)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(self.dump(self.conn), before)
+        self.assertNotIn("lock_minutes", [r[1] for r in self.conn.execute("PRAGMA table_info(users)")])
+
+
 class UpgradeFromV1Tests(unittest.TestCase):
     """Une base déjà utilisée avec la v1 est migrée sans perte vers « Admin »."""
 
@@ -599,7 +773,7 @@ class UpgradeFromV1Tests(unittest.TestCase):
         db.bootstrap_database(conn, None, backup_dir=self.path, key=KEY)
         uid = uid_of(conn)
 
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
         admin = services.get_user(conn, uid)
         self.assertEqual((admin["username"], admin["is_admin"], admin["has_password"]), ("Admin", True, True))
         self.assertEqual(security.verify_password("v1pass", services.find_user(conn, "Admin")["password_hash"]), (True, False))

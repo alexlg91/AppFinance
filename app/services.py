@@ -7,6 +7,7 @@ Multi-utilisateurs : TOUTES les fonctions de données prennent `uid` et filtrent
 Un utilisateur ne peut ni lire, ni modifier, ni supprimer les données d'un autre (un identifiant de
 transaction appartenant à autrui est traité comme « introuvable » : 404).
 """
+import calendar
 import csv
 import datetime as dt
 import io
@@ -112,7 +113,7 @@ def delete_user(conn, actor_id: int, target_id: int) -> list[dict]:
     if get_user(conn, target_id) is None:
         raise ServiceError("Utilisateur introuvable.", 404)
     with conn:
-        for table in ("sessions", "transactions", "accounts", "categories"):  # explicite, sans dépendre de ON DELETE CASCADE
+        for table in ("sessions", "transactions", "recurring", "accounts", "categories"):  # explicite, sans dépendre de ON DELETE CASCADE
             conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (target_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
     return list_users(conn)
@@ -147,6 +148,19 @@ def set_password(conn, uid: int, enabled: bool, password: str | None) -> bool:
         elif not (get_user(conn, uid) or {}).get("has_password"):
             raise ServiceError("Définissez un mot de passe pour activer la protection.")
     return auth_required(conn)
+
+
+def get_lock_minutes(conn, uid: int) -> int:
+    return conn.execute("SELECT lock_minutes FROM users WHERE id = ?", (uid,)).fetchone()["lock_minutes"]
+
+
+def set_lock_minutes(conn, uid: int, minutes: int) -> int:
+    """Délai d'inactivité avant verrouillage (propre à chaque utilisateur)."""
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not C.LOCK_MIN <= minutes <= C.LOCK_MAX:
+        raise ServiceError(f"Le délai doit être compris entre {C.LOCK_MIN} et {C.LOCK_MAX} minutes.")
+    with conn:
+        conn.execute("UPDATE users SET lock_minutes = ? WHERE id = ?", (minutes, uid))
+    return minutes
 
 
 # =============================================================== comptes & catégories
@@ -206,6 +220,7 @@ def bootstrap_payload(conn, user: dict, db_encrypted: bool = False) -> dict:
     uid = user["id"]
     return {**snapshot(conn, uid), "years": available_years(conn, uid),
             "transactions": list_transactions(conn, uid),
+            "recurring": list_recurring(conn, uid), "lock_minutes": get_lock_minutes(conn, uid),
             "password_enabled": auth_required(conn),
             "user": user, "users_count": count_users(conn),
             "db_encrypted": db_encrypted}       # information d'affichage (Paramètres) ; l'application ne la « décide » pas
@@ -385,6 +400,85 @@ def delete_transaction(conn, uid: int, tx_id: int) -> None:
 def clear_transactions(conn, uid: int) -> None:
     with conn:
         conn.execute("DELETE FROM transactions WHERE user_id = ?", (uid,))
+
+
+# =============================================================== dépenses habituelles
+_REC_COLUMNS = "id, name, amount_cents, category, account, day"
+
+
+def _recurring(r) -> dict:
+    return {"id": r["id"], "name": r["name"], "amount": from_cents(r["amount_cents"]),
+            "category": r["category"], "account": r["account"], "day": r["day"]}
+
+
+def list_recurring(conn, uid: int) -> list[dict]:
+    return [_recurring(r) for r in conn.execute(
+        f"SELECT {_REC_COLUMNS} FROM recurring WHERE user_id = ? ORDER BY day, id", (uid,))]
+
+
+def get_recurring(conn, uid: int, rec_id: int) -> dict:
+    row = conn.execute(f"SELECT {_REC_COLUMNS} FROM recurring WHERE id = ? AND user_id = ?", (rec_id, uid)).fetchone()
+    if row is None:  # inexistante OU appartenant à un autre utilisateur : même réponse
+        raise ServiceError("Dépense habituelle introuvable.", 404)
+    return _recurring(row)
+
+
+def _validate_recurring(conn, uid: int, data: dict) -> tuple:
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ServiceError("Le nom de la dépense ne peut pas être vide.")
+    day = data.get("day")
+    if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 31:
+        raise ServiceError("Le jour du mois doit être compris entre 1 et 31.")
+    # Mêmes règles que la « Sortie » qui sera créée (montant, compte et catégorie connus) ; la date est sans importance ici.
+    _, _, account, _, category, name, cents = _validate_tx(
+        conn, uid, {**data, "name": name, "type": C.TX_SORTIE, "date": dt.date(2000, 1, 1)})
+    return (name, cents, category, account, day)
+
+
+def create_recurring(conn, uid: int, data: dict) -> list[dict]:
+    row = _validate_recurring(conn, uid, data)
+    with conn:
+        conn.execute("INSERT INTO recurring(user_id, name, amount_cents, category, account, day) "
+                     "VALUES(?, ?, ?, ?, ?, ?)", (uid, *row))
+    return list_recurring(conn, uid)
+
+
+def update_recurring(conn, uid: int, rec_id: int, data: dict) -> list[dict]:
+    get_recurring(conn, uid, rec_id)
+    row = _validate_recurring(conn, uid, data)
+    with conn:
+        conn.execute("UPDATE recurring SET name=?, amount_cents=?, category=?, account=?, day=? "
+                     "WHERE id=? AND user_id=?", (*row, rec_id, uid))
+    return list_recurring(conn, uid)
+
+
+def delete_recurring(conn, uid: int, rec_id: int) -> list[dict]:
+    with conn:
+        cur = conn.execute("DELETE FROM recurring WHERE id = ? AND user_id = ?", (rec_id, uid))
+    if cur.rowcount == 0:
+        raise ServiceError("Dépense habituelle introuvable.", 404)
+    return list_recurring(conn, uid)
+
+
+def apply_recurring(conn, uid: int, rec_id: int, year: int, month: int) -> tuple[dict, bool]:
+    """Crée UNE « Sortie » dans le mois choisi à partir du modèle (qui reste inchangé).
+    Jour absent du mois (31 février…) : dernier jour du mois.
+    Retourne (transaction, déjà_présente) : `déjà_présente` avertit d'une Sortie du même nom ce mois-là, sans bloquer."""
+    rec = get_recurring(conn, uid, rec_id)
+    if rec["account"] not in {a["name"] for a in get_accounts(conn, uid)}:
+        raise ServiceError(f"Le compte « {rec['account']} » n'existe plus : modifiez cette dépense habituelle.")
+    if rec["category"] not in {c["name"] for c in get_categories(conn, uid) if not c["system"]}:
+        raise ServiceError(f"La catégorie « {rec['category']} » n'existe plus : modifiez cette dépense habituelle.")
+    start, end = _bounds(year, month)
+    wanted = rec["name"].casefold()
+    duplicate = any(r["name"].strip().casefold() == wanted for r in conn.execute(
+        "SELECT name FROM transactions WHERE user_id = ? AND type = 'Sortie' AND date >= ? AND date < ?",
+        (uid, start, end)))
+    day = min(rec["day"], calendar.monthrange(year, month)[1])
+    tx = create_transaction(conn, uid, {"date": dt.date(year, month, day), "type": C.TX_SORTIE, "account": rec["account"],
+                                        "category": rec["category"], "name": rec["name"], "amount": rec["amount"]})
+    return tx, duplicate
 
 
 # =============================================================== dashboard

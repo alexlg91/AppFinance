@@ -50,6 +50,11 @@ export const api = {
   deleteTx: (id) => request('DELETE', `/api/transactions/${id}`),
   clearTx: () => request('DELETE', '/api/transactions'),
 
+  createRecurring: (rec) => request('POST', '/api/recurring', rec),
+  updateRecurring: (id, rec) => request('PUT', `/api/recurring/${id}`, rec),
+  deleteRecurring: (id) => request('DELETE', `/api/recurring/${id}`),
+  applyRecurring: (id, year, month) => request('POST', `/api/recurring/${id}/apply`, { year, month }),
+
   addAccount: (name) => request('POST', '/api/accounts', { name }),
   setInitialBalance: (name, value) => request('PUT', `/api/accounts/${enc(name)}`, { initial_balance: value }),
   deleteAccount: (name) => request('DELETE', `/api/accounts/${enc(name)}`),
@@ -59,6 +64,9 @@ export const api = {
   deleteCategory: (name) => request('DELETE', `/api/categories/${enc(name)}`),
 
   setPassword: (enabled, password) => request('PUT', '/api/settings/password', { enabled, password }),
+
+  setLockMinutes: (minutes) => request('PUT', '/api/settings/lock', { minutes }),
+  activity: () => request('POST', '/api/activity'),
 
   // administration (réservée aux administrateurs : 403 sinon)
   users: () => request('GET', '/api/users'),

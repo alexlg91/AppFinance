@@ -1,10 +1,15 @@
 """Authentification : mots de passe SHA-256 (compatibles avec l'ancien JSON), sessions persistantes par utilisateur."""
 import hashlib
 import hmac
+import re
 import secrets
 import sqlite3
 import threading
 import time
+
+
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+CLOCK_TOLERANCE = 60        # secondes : petite correction d'horloge du serveur (NTP) tolérée
 
 
 # ------------------------------------------------------------------ mots de passe
@@ -31,6 +36,8 @@ def verify_password(candidate: str, stored: str) -> tuple[bool, bool]:
         return False, False
     if _eq(hashed, stored):
         return True, False
+    if SHA256_HEX.fullmatch(stored):    # `stored` est une empreinte : elle n'est JAMAIS acceptée comme mot de passe
+        return False, False
     if _eq(candidate, stored):
         return True, True
     return False, False
@@ -47,21 +54,37 @@ def create_session(conn: sqlite3.Connection, user_id: int, ttl_seconds: int) -> 
     now = int(time.time())
     with conn:
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))  # purge opportuniste
-        conn.execute("INSERT INTO sessions(token_hash, user_id, expires_at) VALUES(?, ?, ?)",
-                     (_token_hash(token), user_id, now + ttl_seconds))
+        conn.execute("INSERT INTO sessions(token_hash, user_id, expires_at, last_activity) VALUES(?, ?, ?, ?)",
+                     (_token_hash(token), user_id, now + ttl_seconds, now))
     return token
 
 
-def validate_session(conn: sqlite3.Connection, token: str, ttl_seconds: int) -> tuple[int | None, bool]:
+def validate_session(conn: sqlite3.Connection, token: str, ttl_seconds: int,
+                     touch: bool = True) -> tuple[int | None, bool]:
     """Retourne (user_id ou None, renouvelée).
-    Fenêtre glissante : renouvelée quand il reste moins de 50 % de la durée."""
+    Fenêtre glissante : renouvelée quand il reste moins de 50 % de la durée.
+
+    Verrouillage : après `users.lock_minutes` sans activité, la session est SUPPRIMÉE (mot de passe exigé).
+    L'inactivité est vérifiée AVANT d'enregistrer l'activité : une requête tardive ne ranime pas une session.
+    `touch=False` : simple vérification d'état, qui ne compte pas comme une activité."""
     if not token:
         return None, False
     now = int(time.time())
     key = _token_hash(token)
-    row = conn.execute("SELECT user_id, expires_at FROM sessions WHERE token_hash = ?", (key,)).fetchone()
+    row = conn.execute(
+        "SELECT s.user_id, s.expires_at, s.last_activity, u.lock_minutes "
+        "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?", (key,)).fetchone()
     if row is None or row["expires_at"] < now:
         return None, False
+    idle = now - row["last_activity"]
+    if idle >= row["lock_minutes"] * 60 or idle < -CLOCK_TOLERANCE:
+        delete_session(conn, token)
+        return None, False
+    if not touch:
+        return row["user_id"], False
+    if idle > 0:
+        with conn:
+            conn.execute("UPDATE sessions SET last_activity = ? WHERE token_hash = ?", (now, key))
     if row["expires_at"] - now < ttl_seconds // 2:
         with conn:
             conn.execute("UPDATE sessions SET expires_at = ? WHERE token_hash = ?",

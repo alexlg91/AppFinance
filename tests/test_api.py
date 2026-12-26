@@ -2,6 +2,7 @@
 import logging
 import os
 import sys
+import time
 from hashlib import sha256
 from pathlib import Path
 
@@ -168,7 +169,8 @@ def test_unauthenticated_requests_are_rejected_everywhere(duo):
     admin, _ = duo
     anonymous = TestClient(admin.app)
     for method, url in (("get", "/api/bootstrap"), ("get", "/api/users"), ("get", "/api/export.csv"),
-                        ("delete", "/api/transactions"), ("get", "/api/dashboard?year=2026&month=1")):
+                        ("delete", "/api/transactions"), ("post", "/api/activity"), ("delete", "/api/recurring/1"),
+                        ("put", "/api/settings/lock"), ("post", "/api/recurring/1/apply"), ("get", "/api/dashboard?year=2026&month=1")):
         assert getattr(anonymous, method)(url).status_code == 401, url
 
 
@@ -300,3 +302,62 @@ def test_no_legacy_warning_without_encryption(tmp_path):
     with make_client(tmp_path, LEGACY, None) as c:                                        # base en clair : le JSON n'aggrave rien
         assert login(c, "Admin", "secret-en-clair").status_code == 200
         assert c.get("/api/bootstrap").json()["legacy_json_in_clear"] is False
+
+
+# ------------------------------------------------------------------ verrouillage après inactivité
+def set_idle(tmp_path, seconds):
+    conn = db.connect(tmp_path / "banque.db", KEY)
+    with conn:
+        conn.execute("UPDATE sessions SET last_activity = ?", (int(time.time()) - seconds,))
+    conn.close()
+
+
+def test_server_locks_after_inactivity(client, tmp_path):
+    client.put("/api/settings/password", json={"enabled": True, "password": "abc"})
+    assert client.get("/api/bootstrap").json()["lock_minutes"] == 5
+    assert client.put("/api/settings/lock", json={"minutes": 0}).status_code == 422
+    assert client.put("/api/settings/lock", json={"minutes": 2}).json() == {"lock_minutes": 2}
+
+    set_idle(tmp_path, 110)
+    assert client.get("/api/auth/status").json()["authenticated"] is True        # simple contrôle : ne prolonge pas
+    assert client.post("/api/activity").status_code == 200                       # activité réelle : prolonge
+    set_idle(tmp_path, 121)
+    assert client.post("/api/activity").status_code == 401                       # trop tard : ne ranime rien
+    assert client.get("/api/bootstrap").status_code == 401
+    assert client.get("/api/auth/status").json()["authenticated"] is False
+
+    stored = sha256(b"abc").hexdigest()
+    assert login(client, "Admin", stored).status_code == 401                     # l'empreinte n'est pas un mot de passe
+    assert login(client, "Admin", "abc").status_code == 200
+    assert client.get("/api/bootstrap").json()["lock_minutes"] == 2              # délai conservé
+
+
+def test_no_lock_without_password(client):
+    assert client.post("/api/activity").status_code == 200
+    assert client.get("/api/bootstrap").status_code == 200
+
+
+# ------------------------------------------------------------------ dépenses habituelles
+def test_recurring_api(duo):
+    admin, alice = duo
+    rec = {"name": "Loyer", "amount": 650, "category": "Appartement", "account": "Compte Courant", "day": 31}
+    r = admin.post("/api/recurring", json=rec)
+    assert r.status_code == 201
+    rid = r.json()["recurring"][0]["id"]
+    assert admin.get("/api/bootstrap").json()["recurring"] == [{**rec, "id": rid}]
+    assert alice.get("/api/bootstrap").json()["recurring"] == []
+    assert alice.post(f"/api/recurring/{rid}/apply", json={"year": 2026, "month": 2}).status_code == 404
+
+    first = admin.post(f"/api/recurring/{rid}/apply", json={"year": 2027, "month": 2})
+    assert first.status_code == 201
+    body = first.json()
+    assert (body["transaction"]["date"], body["transaction"]["type"], body["duplicate"]) == ("2027-02-28", "Sortie", False)
+    assert body["balances"]["Compte Courant"] == -650
+    assert admin.post(f"/api/recurring/{rid}/apply", json={"year": 2027, "month": 2}).json()["duplicate"] is True
+    assert admin.post(f"/api/recurring/{rid}/apply", json={"year": 2027, "month": 13}).status_code == 422
+    assert len(admin.get("/api/bootstrap").json()["transactions"]) == 2
+
+    assert admin.post("/api/recurring", json={**rec, "day": 32}).status_code == 422
+    assert admin.put(f"/api/recurring/{rid}", json={**rec, "amount": 700}).json()["recurring"][0]["amount"] == 700
+    assert admin.delete(f"/api/recurring/{rid}").json() == {"recurring": []}
+    assert len(admin.get("/api/bootstrap").json()["transactions"]) == 2          # les transactions créées restent

@@ -8,6 +8,8 @@ export const state = {
   total: 0,
   years: [],
   transactions: [],        // toutes les transactions : filtrage et tri se font côté client
+  recurring: [],           // dépenses habituelles : [{id, name, amount, category, account, day}]
+  lockMinutes: 5,          // verrouillage après N minutes d'inactivité (si la connexion est obligatoire)
   protected: false,        // la connexion est-elle obligatoire (plusieurs utilisateurs ou mot de passe actif) ?
   user: { id: 0, username: '', is_admin: false, has_password: false },   // utilisateur connecté
   usersCount: 1,
@@ -38,6 +40,8 @@ export function hydrate(data) {
   applySnapshot(data);
   state.years = data.years;
   state.transactions = data.transactions;
+  state.recurring = data.recurring;
+  state.lockMinutes = data.lock_minutes;
   state.protected = data.password_enabled;
   state.user = data.user;
   state.usersCount = data.users_count;

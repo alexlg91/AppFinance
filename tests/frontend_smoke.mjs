@@ -6,7 +6,7 @@ import test from 'node:test';
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = (n) => JSON.parse(readFileSync(join(here, 'fixtures', n), 'utf-8'));
@@ -27,6 +27,11 @@ class Element extends Node {
     this.attrs = {}; this.listeners = {}; this.className = ''; this.hidden = false; this.open = false;
     this.style = { setProperty(k, v) { this[k] = v; } };
     this._value = undefined;
+    this.classList = {
+      add: (c) => this.classList.toggle(c, true), remove: (c) => this.classList.toggle(c, false),
+      contains: (c) => this.className.split(' ').includes(c),
+      toggle: (c, on) => { this.className = [...this.className.split(' ').filter((x) => x && x !== c), ...(on ? [c] : [])].join(' '); },
+    };
     for (const p of PROPS) this[p] = p === 'checked' || p === 'selected' || p === 'disabled' || p === 'required' ? false : '';
   }
   get value() {
@@ -53,6 +58,7 @@ class Element extends Node {
   setAttribute(k, v) { this.attrs[k] = v; }
   getAttribute(k) { return this.attrs[k] ?? null; }
   addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
+  contains(n) { let hit = false; this.walk?.((x) => { if (x === n) hit = true; }); return hit; }
   focus() {} showModal() { this.open = true; } close() { this.open = false; }
   walk(fn) { fn(this); this.children.forEach((c) => c.walk?.(fn)); }
   all(pred) { const out = []; this.walk((n) => { if (n !== this && pred(n)) out.push(n); }); return out; }
@@ -97,6 +103,8 @@ globalThis.Chart = FakeChart;
 
 const calls = [];
 let nextId = 100;
+let recurringDb = [];
+const applied = [];
 let usersDb = [
   { id: 1, username: 'Admin', is_admin: true, has_password: true },
   { id: 2, username: 'Alice', is_admin: false, has_password: true },
@@ -117,6 +125,22 @@ globalThis.fetch = async (url, init = {}) => {
     return reply({ users: usersDb });
   }
   if (url.startsWith('/api/users/') && url.endsWith('/password')) return reply({ users: usersDb });
+  if (url === '/api/settings/lock') return reply({ lock_minutes: body.minutes });
+  if (/^\/api\/recurring\/\d+\/apply$/.test(url)) {
+    const rec = recurringDb.find((r) => r.id === +url.split('/')[3]);
+    const p = (n) => String(n).padStart(2, '0');
+    const { day, id, ...tx } = rec;
+    const duplicate = applied.includes(`${id}:${body.year}-${body.month}`);
+    applied.push(`${id}:${body.year}-${body.month}`);
+    return reply({ transaction: { ...tx, id: nextId++, type: 'Sortie', target_account: null, date: `${body.year}-${p(body.month)}-${p(day)}` }, duplicate, ...balances }, 201);
+  }
+  if (url.startsWith('/api/recurring')) {
+    const id = +url.split('/')[3];
+    if (init.method === 'POST') recurringDb = [...recurringDb, { id: nextId++, ...body }];
+    if (init.method === 'PUT') recurringDb = recurringDb.map((r) => (r.id === id ? { id, ...body } : r));
+    if (init.method === 'DELETE') recurringDb = recurringDb.filter((r) => r.id !== id);
+    return reply({ recurring: recurringDb });
+  }
   if (url === '/api/settings/password') return reply({ password_enabled: true, has_password: body.enabled });
   if (init.method === 'POST' && url === '/api/transactions') return reply({ transaction: { id: nextId++, ...body }, ...balances }, 201);
   if (init.method === 'PUT' && url.startsWith('/api/transactions/')) return reply({ transaction: { id: +url.split('/').pop(), ...body }, ...balances });
@@ -128,12 +152,13 @@ globalThis.fetch = async (url, init = {}) => {
 const tmp = mkdtempSync(join(tmpdir(), 'front-'));
 cpSync(join(here, '../app/static/js'), tmp, { recursive: true });
 writeFileSync(join(tmp, 'package.json'), '{"type":"module"}');
-const imp = (f) => import(join(tmp, f));
+const imp = (f) => import(pathToFileURL(join(tmp, f)).href);
 const { state, hydrate } = await imp('store.js');
 const { createTransactions } = await imp('transactions.js');
 const { createDashboard } = await imp('dashboard.js');
 const { createSettings } = await imp('settings.js');
 const { createSimulator } = await imp('simulator.js');
+const { upcomingMonths } = await imp('logic.js');
 
 hydrate(fixture('bootstrap.json'));
 const dialog = new Element('dialog');
@@ -201,6 +226,86 @@ test('transactions : ajout, suppression avec « Annuler », édition inline', as
   const put = calls.filter((c) => c.method === 'PUT').pop();
   assert.equal(put.body.amount, 99);
   assert.equal(view.all((n) => n.className.includes('editing')).length, 0);
+});
+
+test('dépenses habituelles : ajout, glisser-déposer sur un mois, doublon signalé, modification, suppression', async () => {
+  const view = new Element('section');
+  createTransactions(view, { simulator }).activate();
+  const button = (text) => byText(view, 'BUTTON', text);
+
+  await fire(button('Nouvelle dépense habituelle'), 'click');
+  const form = view.all((n) => n.className === 'rec-form')[0];
+  const [name, amount, day] = form.all((n) => n.tagName === 'INPUT');
+  name.value = '<b>Loyer</b>'; amount.value = '650.5'; day.value = '5';
+  await fire(form, 'submit');
+  assert.deepEqual(calls.at(-1).body, { name: '<b>Loyer</b>', amount: 650.5, category: 'Salaire', account: 'Compte Courant', day: 5 });
+  const card = () => view.all((n) => n.className === 'rec-card')[0];
+  assert.ok(card().textContent.includes('<b>Loyer</b>'), 'nom affiché tel quel, jamais interprété');
+
+  // mois courant et suivant toujours présents, même sans transaction
+  const zone = (m) => view.all((n) => n.attrs['data-month'] === `${m.year}-${m.month}`)[0];
+  const [, next] = upcomingMonths();
+  for (const m of upcomingMonths()) assert.ok(zone(m), `zone ${m.month}/${m.year}`);
+
+  const dataTransfer = { setData() {} };
+  const applies = () => calls.filter((c) => c.url.endsWith('/apply'));
+  const before = state.transactions.length;
+  await fire(zone(next), 'drop', { dataTransfer });
+  assert.equal(applies().length, 0, 'dépôt étranger ignoré');
+
+  await fire(card(), 'dragstart', { dataTransfer });
+  assert.ok(view.classList.contains('dragging'), 'zones signalées pendant le glisser');
+  const target = zone(next);
+  await fire(target, 'dragenter', { dataTransfer });
+  await fire(target, 'dragover', { dataTransfer });
+  assert.ok(target.classList.contains('over'), 'mois survolé mis en évidence');
+  await fire(target, 'drop', { dataTransfer });
+  await fire(target, 'drop', { dataTransfer });
+  await fire(card(), 'dragend');
+  assert.equal(applies().length, 1, 'un dépôt = une seule transaction');
+  assert.deepEqual(applies()[0].body, { year: next.year, month: next.month });
+  assert.equal(state.transactions.length, before + 1);
+  assert.ok(!view.classList.contains('dragging'));
+  assert.ok(card(), 'le modèle reste dans le volet');
+  assert.equal(zone(next).all(isRow).length, 1, 'visible sous son mois, même hors de l’année filtrée');
+
+  // bouton « Ajouter au mois… » : même mois -> avertissement non bloquant
+  await fire(button('Ajouter au mois…'), 'click');
+  const picker = view.all((n) => n.className === 'rec-picker')[0];
+  const [month, year] = picker.all((n) => n.tagName === 'SELECT');
+  month.value = String(next.month); year.value = String(next.year);
+  await fire(picker, 'submit');
+  assert.equal(state.transactions.length, before + 2);
+  assert.ok(toastBox.textContent.includes('existait déjà'));
+
+  await fire(byLabel(view, 'Modifier <b>Loyer</b>'), 'click');
+  const edit = view.all((n) => n.className === 'rec-form')[0];
+  edit.all((n) => n.type === 'number')[0].value = '700';
+  await fire(edit, 'submit');
+  assert.equal(state.recurring[0].amount, 700);
+  await fire(byLabel(view, 'Supprimer <b>Loyer</b>'), 'click');
+  assert.equal(state.recurring.length, 0);
+  assert.equal(state.transactions.length, before + 2, 'les transactions déjà créées sont conservées');
+  assertClean(view);
+});
+
+test('paramètres : délai de verrouillage affiché et enregistré seulement si un mot de passe est défini', async () => {
+  const saved = state.user;
+  try {
+    state.user = { ...saved, has_password: false };
+    const open = new Element('section');
+    createSettings(open, { simulator, onAuthChanged() {} }).activate();
+    assert.equal(byLabel(open, 'Délai de verrouillage en minutes'), undefined);
+    state.user = { ...saved, has_password: true };
+    const view = new Element('section');
+    createSettings(view, { simulator, onAuthChanged() {} }).activate();
+    const input = byLabel(view, 'Délai de verrouillage en minutes');
+    assert.equal(input.value, '5');
+    input.value = '12';
+    await fire(view.all((n) => n.tagName === 'FORM' && n.all((c) => c === input).length)[0], 'submit');
+    assert.equal(state.lockMinutes, 12);
+    await new Promise((r) => setTimeout(r, 5));                              // laisse finir le chargement des utilisateurs
+  } finally { state.user = saved; state.lockMinutes = 5; state.usersCount = 1; }
 });
 
 test('transfert : refuse même compte de départ et d’arrivée sans appel réseau', async () => {

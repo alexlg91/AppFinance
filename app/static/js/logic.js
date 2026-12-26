@@ -88,6 +88,29 @@ export function shade(value, max, base) {
   return `rgba(${r}, ${g}, ${b}, ${t.toFixed(2)})`;
 }
 
+/** Mois courant et suivant(s) : toujours proposés comme cibles, même sans transaction. */
+export function upcomingMonths(d = new Date(), count = 2) {
+  return Array.from({ length: count }, (_, i) => {
+    const m = new Date(d.getFullYear(), d.getMonth() + i, 1);
+    return { year: m.getFullYear(), month: m.getMonth() + 1 };
+  });
+}
+
+/** Nombre de transactions d'un mois (tous filtres ignorés). */
+export function countInMonth(txs, year, month) {
+  const prefix = `${year}-${String(month).padStart(2, '0')}-`;
+  return txs.filter((t) => t.date.startsWith(prefix)).length;
+}
+
+/** Verrouillage : que faire maintenant ? (instants en ms) 'lock' = délai écoulé ; 'signal' = prévenir le serveur d'une activité ; null.
+    L'échéance prime toujours : après une veille, une activité ancienne non signalée ne prolonge rien. */
+export function lockAction(now, lastActivity, lastSignal, minutes) {
+  const delay = minutes * 60000;
+  if (now - lastActivity >= delay) return 'lock';
+  if (lastActivity > lastSignal && now - lastSignal >= Math.min(20000, delay / 4)) return 'signal';
+  return null;
+}
+
 export function todayISO(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;

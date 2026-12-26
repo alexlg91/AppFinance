@@ -98,7 +98,7 @@ def auth_status(request: Request, conn=Depends(get_conn)):
     if required:
         settings: Settings = request.app.state.settings
         uid, _ = security.validate_session(
-            conn, request.cookies.get(SESSION_COOKIE, ""), settings.session_ttl_days * 86400)
+            conn, request.cookies.get(SESSION_COOKIE, ""), settings.session_ttl_days * 86400, touch=False)
         authenticated = uid is not None and services.get_user(conn, uid) is not None
     return {"password_enabled": required, "authenticated": authenticated}
 
@@ -187,6 +187,29 @@ def clear_transactions(user: dict = Depends(current_user), conn=Depends(get_conn
     return services.balances_payload(conn, user["id"])
 
 
+# --- dépenses habituelles
+@private.post("/recurring", status_code=201)
+def create_recurring(body: schemas.RecurringIn, user: dict = Depends(current_user), conn=Depends(get_conn)):
+    return {"recurring": services.create_recurring(conn, user["id"], body.model_dump())}
+
+
+@private.put("/recurring/{rec_id}")
+def update_recurring(rec_id: int, body: schemas.RecurringIn, user: dict = Depends(current_user), conn=Depends(get_conn)):
+    return {"recurring": services.update_recurring(conn, user["id"], rec_id, body.model_dump())}
+
+
+@private.delete("/recurring/{rec_id}")
+def delete_recurring(rec_id: int, user: dict = Depends(current_user), conn=Depends(get_conn)):
+    return {"recurring": services.delete_recurring(conn, user["id"], rec_id)}
+
+
+@private.post("/recurring/{rec_id}/apply", status_code=201)
+def apply_recurring(rec_id: int, body: schemas.MonthIn, user: dict = Depends(current_user), conn=Depends(get_conn)):
+    """Ajoute la dépense habituelle au mois choisi (une transaction par appel)."""
+    tx, duplicate = services.apply_recurring(conn, user["id"], rec_id, body.year, body.month)
+    return {"transaction": tx, "duplicate": duplicate, **services.balances_payload(conn, user["id"])}
+
+
 # --- comptes (le nom fait office d'identifiant, comme dans l'ancien JSON ; `:path` tolère les « / »)
 @private.post("/accounts", status_code=201)
 def add_account(body: schemas.AccountIn, user: dict = Depends(current_user), conn=Depends(get_conn)):
@@ -237,6 +260,17 @@ def update_password(body: schemas.PasswordIn, request: Request, response: Respon
     else:
         response.delete_cookie(SESSION_COOKIE, path="/")
     return {"password_enabled": required, "has_password": has_password}
+
+
+@private.put("/settings/lock")
+def update_lock(body: schemas.LockIn, user: dict = Depends(current_user), conn=Depends(get_conn)):
+    return {"lock_minutes": services.set_lock_minutes(conn, user["id"], body.minutes)}
+
+
+@private.post("/activity")
+def activity():
+    """Signal d'activité réelle envoyé par l'interface : `current_user` a déjà vérifié PUIS prolongé la session."""
+    return {"ok": True}
 
 
 @private.get("/export.csv")
@@ -294,12 +328,12 @@ async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     os.umask(0o077)   # fichiers créés (base, journaux) lisibles par le seul utilisateur du service
     _check_data_dir(settings.data_dir)
-    # Garantit l'état voulu AVANT d'ouvrir la base : chiffre automatiquement une base (et sa sauvegarde v1) encore en clair,
+    # Garantit l'état voulu AVANT d'ouvrir la base : chiffre automatiquement une base (et ses sauvegardes de mise à niveau) encore en clair,
     # ou refuse de démarrer si la base est chiffrée sans clé configurée.
-    db.prepare_storage(settings.db_path, settings.db_key, extra=[settings.v1_backup_path])
+    db.prepare_storage(settings.db_path, settings.db_key, extra=[settings.v1_backup_path, settings.v2_backup_path])
     conn = db.connect(settings.db_path, settings.db_key)
     try:
-        # schéma (mise à niveau v1 -> v2 si besoin, avec sauvegarde) + migration JSON au 1er lancement
+        # schéma (mise à niveau si besoin, avec sauvegarde) + migration JSON au 1er lancement
         db.bootstrap_database(conn, settings.legacy_json_path, backup_dir=settings.data_dir, key=settings.db_key)
     finally:
         conn.close()

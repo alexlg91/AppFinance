@@ -27,6 +27,29 @@ explicite plutôt que de démarrer vide.
 
 Sans fichier JSON : base neuve avec les mêmes comptes/catégories par défaut que l'ancienne appli.
 
+## Mettre à jour une installation existante (NAS)
+
+`data/` (vos comptes) et `secrets/db_key` (la clé) ne doivent être **ni remplacés, ni supprimés** ; ne relancez pas `generate_key.py`.
+
+1. Arrêter le projet, puis copier `data/` et `secrets/` ailleurs (sauvegarde).
+2. Copier le nouveau code par-dessus l'ancien, **sans** `data/` ni `secrets/`. Un seul fichier compose doit rester : `docker-compose.yaml` (supprimer un ancien `docker-compose.yml`).
+3. **Reconstruire l'image** : `docker compose up -d --build`. Recréer le conteneur sans reconstruire relancerait l'ancienne version.
+
+Au démarrage, la base est mise à niveau automatiquement (v2 → v3), après une copie `data/banque.v2.bak.db` (chiffrée avec la même clé). Le mot de passe est redemandé une fois.
+
+## Dépenses habituelles
+
+Onglet **Transactions**, volet rétractable à droite : enregistrez vos dépenses qui reviennent (nom, montant, catégorie, compte, jour du mois),
+puis **glissez-les sur un mois** : une « Sortie » est créée et enregistrée aussitôt, le modèle reste dans le volet. Le mois en cours et le suivant
+sont toujours proposés, même vides ; pour un autre mois, ou sur téléphone, utilisez « ➕ Ajouter au mois… ».
+Si le jour n'existe pas dans le mois (31 février), le dernier jour est utilisé. Une dépense du même nom déjà présente est signalée, sans blocage.
+
+## Verrouillage après inactivité
+
+Si l'accès est protégé par mot de passe, l'application se verrouille après **5 minutes** sans activité (réglable de 1 à 120 minutes dans
+Paramètres, par utilisateur) ; le bouton « 🔒 Verrouiller » le fait immédiatement. L'échéance est contrôlée **par le serveur** : elle s'applique
+aussi après une mise en veille ou si l'onglet a été fermé.
+
 ## Chiffrement de la base
 
 La base `data/banque.db` est chiffrée avec **SQLCipher 4 (AES-256)** : ouverte avec un éditeur, un client SQLite ordinaire
@@ -57,7 +80,7 @@ clair sur le serveur, d'où les consignes ci-dessous.
 2. Gardez `secrets/` **hors du dossier partagé** en SMB/NFS et **hors des sauvegardes de `data/`**. Sinon la clé voyage avec la base et le chiffrement ne sert plus à rien.
 3. Droits : fichier en `600`, dossier en `700`, propriétaire = l'utilisateur du conteneur (`PUID`). `generate_key.py` s'en charge et refuse d'écraser une clé existante.
 4. Pas de rotation de clé intégrée (changer de clé = ré-exporter la base ; non fourni).
-5. `DB_KEY_FILE` (fichier, utilisé par `docker-compose.yml` via un *secret* Docker) est préférable à `DB_KEY` (variable d'environnement, visible avec `docker inspect`). Si les deux sont définies, le fichier l'emporte.
+5. `DB_KEY_FILE` (fichier, utilisé par `docker-compose.yaml` via un *secret* Docker) est préférable à `DB_KEY` (variable d'environnement, visible avec `docker inspect`). Si les deux sont définies, le fichier l'emporte.
 
 ### Activation sur une base existante (conversion automatique)
 
@@ -119,7 +142,7 @@ si le build échoue, le message d'erreur de l'étape `pip install` indique la d�
 |---|---|
 | `PermissionError: [Errno 13] Permission denied: '/srv/app/__init__.py'` | Fichiers du projet illisibles pour l'utilisateur du conteneur (umask 077 à l'extraction). Corrigé dans le `Dockerfile` (`chmod -R a+rX /srv`) ; pour une ancienne version : `chmod -R a+rX app scripts` puis `docker compose build --no-cache`. |
 | `Le dossier de données « /data » n'est pas accessible en écriture…` | `./data` n'appartient pas à l'utilisateur du conteneur. Lancer avec `PUID=$(id -u) PGID=$(id -g) docker compose up -d`, ou `sudo chown -R $(id -u):$(id -g) ./data`. Créez `./data` **avant** le premier lancement (sinon Docker le crée en root). |
-| Docker Compose se plaint du secret `banque_db_key` / du fichier `./secrets/db_key` introuvable au `docker compose up` | La clé n'existe pas encore : étape 1 du démarrage rapide. Pour **ne pas** chiffrer : retirer les blocs `secrets` et la ligne `DB_KEY_FILE` de `docker-compose.yml`. |
+| Docker Compose se plaint du secret `banque_db_key` / du fichier `./secrets/db_key` introuvable au `docker compose up` | La clé n'existe pas encore : étape 1 du démarrage rapide. Pour **ne pas** chiffrer : retirer les blocs `secrets` et la ligne `DB_KEY_FILE` de `docker-compose.yaml`. |
 | `DB_KEY_FILE=… : lecture impossible pour l'utilisateur …` | `./secrets/db_key` n'appartient pas à `PUID` : `sudo chown $(id -u):$(id -g) ./secrets/db_key && chmod 600 ./secrets/db_key`. |
 | `…est chiffrée mais aucune clé n'est configurée` | `DB_KEY_FILE`/`DB_KEY` absents alors que la base est chiffrée : restaurez la configuration d'origine. |
 | `clé de chiffrement incorrecte (ou base non chiffrée)` | Ce n'est pas la clé qui a chiffré cette base. Retrouvez la bonne (sauvegarde de la clé). |
@@ -161,7 +184,7 @@ transactions et soldes sont conservés. Seules les sessions ouvertes sont abando
 | `DB_KEY_FILE` | *(vide)* | Chemin du fichier contenant la clé de chiffrement (64 caractères hexadécimaux). **Recommandé.** |
 | `DB_KEY` | *(vide)* | Même clé, directement en variable (moins sûr : visible avec `docker inspect`). Ignorée si `DB_KEY_FILE` est défini. Sans clé : base non chiffrée. |
 | `COOKIE_SECURE` | `false` | `true` dès que l'appli est servie en HTTPS |
-| `SESSION_TTL_DAYS` | `30` | Durée de session **glissante** (prolongée à l'usage) |
+| `SESSION_TTL_DAYS` | `30` | Durée maximale d'une session (prolongée à l'usage). Le verrouillage après inactivité s'applique avant. |
 | `ENABLE_DOCS` | `false` | `true` expose Swagger sur `/api/docs` |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | IP autorisées à fournir `X-Forwarded-For` (vraie IP pour l'anti brute-force : 8 échecs → blocage 15 min) |
 
@@ -200,7 +223,7 @@ Navigateur ── JSON/HTTP ──► FastAPI (routes minces) ──► services
 
 ```
 banque/
-├── Dockerfile · docker-compose.yml · requirements*.txt · pytest.ini
+├── Dockerfile · docker-compose.yaml · requirements*.txt · pytest.ini
 ├── secrets/db_key                 Clé de chiffrement (créée par vous, jamais versionnée ni copiée dans l'image)
 ├── scripts/                       fetch_vendor.py (Chart.js) · generate_key.py (clé) · backup.py (sauvegarde à chaud chiffrée)
 ├── app/

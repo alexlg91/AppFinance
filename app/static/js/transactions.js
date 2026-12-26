@@ -4,8 +4,9 @@
    (un seul nœud DOM par ligne, pas de grille de widgets recréée par un serveur). */
 import { api } from './api.js';
 import { state, userCategories, categoryColor, applyBalances } from './store.js';
+import { createRecurring } from './recurring.js';
 import { h, field, fillSelect, fmtMoney, fmtSigned, renderBalanceCards, toast, errorMessage, tone } from './ui.js';
-import { MONTHS, SORTS, filterTransactions, sortTransactions, summarize, groupByMonth, todayISO, fmtDate } from './logic.js';
+import { MONTHS, SORTS, filterTransactions, sortTransactions, summarize, groupByMonth, todayISO, fmtDate, upcomingMonths, countInMonth } from './logic.js';
 
 const PAGE_SIZE = 300;          // lignes rendues d'un coup ; « Afficher plus » pour la suite
 const TYPES = ['Entrée', 'Sortie', 'Transfert'];
@@ -16,6 +17,9 @@ export function createTransactions(root, { simulator }) {
   const filters = { year: String(now.getFullYear()), query: '', category: 'all', account: 'all', type: 'all', sort: 'date_desc' };
   let editingId = null;
   let limit = PAGE_SIZE;
+  let dragged = null;            // dépense habituelle en cours de glisser
+  let hot = null;                // mois survolé
+  let applying = false;
 
   const accountNames = () => state.accounts.map((a) => a.name);
 
@@ -129,6 +133,88 @@ export function createTransactions(root, { simulator }) {
       field('Année', ctl.year), field('Recherche (nom)', ctl.query), field('Catégorie', ctl.category),
       field('Compte', ctl.account), field('Type', ctl.type), field("Tri d'affichage", ctl.sort)),
     summary, list);
+
+  // ------------------------------------------------------------------ dépenses habituelles (volet de droite)
+  const recurring = createRecurring({
+    onApply: applyRecurring,
+    onToggle: (open) => root.classList.toggle('with-panel', open),
+    onDrag: (rec) => {
+      dragged = rec;
+      setHot(null);
+      // Différé : modifier la page pendant « dragstart » annule le glisser dans Chrome.
+      setTimeout(() => root.classList.toggle('dragging', dragged !== null), 0);
+    },
+  });
+  root.append(recurring.el);
+
+  function setHot(zone) {
+    if (hot === zone) return;
+    hot?.classList.remove('over');
+    hot = zone;
+    hot?.classList.add('over');
+  }
+
+  /** Section d'un mois : zone de dépôt des dépenses habituelles. */
+  function monthZone({ year, month }, ...content) {
+    const accept = (e) => {
+      if (!dragged) return;                 // fichier ou texte étranger : ignoré
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      setHot(zone);
+    };
+    const zone = h('section', {
+      class: 'month-zone', 'data-month': `${year}-${month}`,
+      onDragenter: accept, onDragover: accept,
+      onDragleave: (e) => { if (hot === zone && !(e.relatedTarget && zone.contains(e.relatedTarget))) setHot(null); },
+      onDrop: (e) => {
+        if (!dragged) return;
+        e.preventDefault();
+        const rec = dragged;
+        dragged = null;                     // un dépôt = une seule transaction
+        setHot(null);
+        return applyRecurring(rec, year, month);
+      },
+    }, ...content);
+    return zone;
+  }
+
+  async function applyRecurring(rec, year, month) {
+    if (applying) return;
+    applying = true;
+    try {
+      const res = await api.applyRecurring(rec.id, year, month);
+      addTransaction(res);
+      const tx = res.transaction;
+      const where = `${MONTHS[month - 1]} ${year}`;
+      const always = upcomingMonths().some((m) => m.year === year && m.month === month);   // affiché quelle que soit l'année filtrée
+      const hidden = filterTransactions([tx], always ? { ...filters, year: 'all' } : filters).length ? '' : ' Elle n’apparaît pas dans la liste avec les filtres actuels.';
+      toast((res.duplicate
+        ? `⚠ « ${tx.name} » existait déjà en ${where} : ajoutée une fois de plus (${fmtDate(tx.date)}).`
+        : `« ${tx.name} » ajoutée en ${where} (${fmtDate(tx.date)}).`) + hidden,
+      { actionLabel: 'Annuler', onAction: () => removeTransaction(tx), duration: res.duplicate ? 9000 : 6000 });
+    } catch (err) { toast(errorMessage(err), { type: 'error' }); } finally { applying = false; }
+  }
+
+  /** Mois courant et suivant absents des groupes affichés : toujours présents comme zones de dépôt.
+      Leurs transactions y restent visibles même hors de l'année filtrée (en décembre, on prépare janvier). */
+  function extraZones(groups, listed) {
+    const shown = new Set(listed);
+    return upcomingMonths()
+      .filter((m) => !groups.some((g) => g.year === m.year && g.month === m.month))
+      .map((m) => {
+        const count = countInMonth(state.transactions, m.year, m.month);
+        const items = sortTransactions(filterTransactions(state.transactions, { ...filters, year: 'all' }), filters.sort)
+          .filter((t) => !shown.has(t) && countInMonth([t], m.year, m.month));
+        const hidden = count - items.length - countInMonth(listed, m.year, m.month);
+        const note = !count ? 'Aucune transaction pour le moment.'
+          : hidden ? `${hidden} transaction(s) masquée(s) par les filtres.`
+            : items.length ? 'Hors de l’année sélectionnée : non compté dans le résumé ci-dessus.' : `${count} transaction(s) dans la liste ci-dessous.`;
+        return { ...m, node: monthZone(m,
+          h('h3', { class: 'month-head extra' }, `📅 ${MONTHS[m.month - 1]} ${m.year}`),
+          items.length ? [rowHead(), ...items.map(row)] : null,
+          h('div', { class: 'muted month-note' }, note)) };
+      });
+  }
 
   /** Met à jour les listes déroulantes quand comptes / catégories / années ont changé (valeurs conservées). */
   function syncOptions() {
@@ -270,17 +356,21 @@ export function createTransactions(root, { simulator }) {
     const items = sortTransactions(filterTransactions(state.transactions, filters), filters.sort);
     renderSummary(items);
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'empty' }, 'Aucune transaction ne correspond aux critères de recherche actuels.'));
+      list.replaceChildren(h('div', { class: 'empty' }, 'Aucune transaction ne correspond aux critères de recherche actuels.'),
+        ...extraZones([], []).map((z) => z.node));
       return;
     }
     const visible = items.slice(0, limit);
     const frag = document.createDocumentFragment();
     if (filters.sort.startsWith('date')) {            // tri par date : groupes « Mois Année »
-      for (const g of groupByMonth(visible)) {
-        frag.append(h('h3', { class: 'month-head' }, `📅 ${MONTHS[g.month - 1]} ${g.year}`), rowHead(), ...g.items.map(row));
-      }
+      const groups = groupByMonth(visible);
+      const zones = groups.map((g) => ({ year: g.year, month: g.month, node: monthZone(g,
+        h('h3', { class: 'month-head' }, `📅 ${MONTHS[g.month - 1]} ${g.year}`), rowHead(), ...g.items.map(row)) }));
+      const way = filters.sort === 'date_asc' ? 1 : -1;
+      const order = (z) => z.year * 12 + z.month;
+      frag.append(...[...zones, ...extraZones(groups, visible)].sort((a, b) => way * (order(a) - order(b))).map((z) => z.node));
     } else {                                          // autres tris : liste continue (un en-tête de mois n'aurait pas de sens)
-      frag.append(rowHead(), ...visible.map(row));
+      frag.append(...extraZones([], visible).map((z) => z.node), rowHead(), ...visible.map(row));
     }
     if (items.length > limit) {
       frag.append(h('button', { class: 'btn more', type: 'button', onClick: () => { limit += PAGE_SIZE; renderList(); } },
@@ -293,6 +383,7 @@ export function createTransactions(root, { simulator }) {
     activate() {
       syncOptions();
       renderBalanceCards(cards, state, true);
+      recurring.render();
       renderList();
     },
   };

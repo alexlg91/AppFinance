@@ -32,3 +32,6 @@ FALLBACK_COLOR = "#3B82F6"
 
 # Premier utilisateur (administrateur) créé à l'installation ou lors de la migration depuis la v1 / Streamlit.
 DEFAULT_ADMIN_USERNAME = "Admin"
+
+# Verrouillage après inactivité : bornes du délai réglable (minutes). Valeur par défaut (5) : schéma de la table users.
+LOCK_MIN, LOCK_MAX = 1, 120
