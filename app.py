@@ -6,6 +6,8 @@ import calendar
 import json
 import os
 import hashlib
+import re
+import time
 import streamlit.components.v1 as components
 
 # ==========================================
@@ -13,25 +15,15 @@ import streamlit.components.v1 as components
 # ==========================================
 st.set_page_config(page_title="Gestion Bancaire", layout="wide", page_icon="💰")
 
-# Script KeepAlive pour éviter les déconnexions d'inactivité
-components.html(
-    """
-    <script>
-    setInterval(function() {
-        window.parent.postMessage('keepAlive', '*');
-    }, 30000);
-    </script>
-    """,
-    height=0,
-    width=0,
-)
-
 # Style CSS personnalisé pour interface compacte
 st.markdown("""
 <style>
     .block-container {
-        padding-top: 0.8rem !important;
+        padding-top: 1.8rem !important;
         padding-bottom: 1rem !important;
+    }
+    div:has(> .st-key-zone_surveillance) {
+        position: absolute;
     }
 
     h1 {
@@ -79,6 +71,17 @@ st.markdown("""
         margin: 0.4rem 0 !important;
         border-color: #E5E7EB !important;
     }
+
+    /* Mois sur lesquels déposer une dépense habituelle */
+    body[data-glisser] [class*="st-key-zone_mois_"] {
+        outline: 1px dashed #9CA3AF;
+        outline-offset: 4px;
+        border-radius: 6px;
+    }
+    body[data-glisser] [class*="st-key-zone_mois_"][data-survol] {
+        outline: 2px solid #E53E3E;
+        background-color: rgba(229, 62, 62, 0.15);
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -87,6 +90,8 @@ st.markdown("""
 # ==========================================
 DATA_FILE = "data/banque_data.json"
 os.makedirs("data", exist_ok=True)
+
+DELAI_VERROUILLAGE_DEFAUT = 5  # minutes d'inactivité avant verrouillage
 
 DEFAULT_CATEGORIES = ["Salaire", "Aide", "Virement", "Abonnement", "Voiture", "Cigarettes", "Occasion", "Appartement", "Course"]
 
@@ -112,6 +117,16 @@ def hacher_mot_de_passe(password: str) -> str:
         return ""
     return hashlib.sha256(password.encode('utf-8')).hexdigest()
 
+def est_un_hash(valeur: str) -> bool:
+    """Indique si la valeur stockée est déjà un hash SHA-256 (et non un ancien mot de passe en clair)."""
+    return re.fullmatch(r"[0-9a-f]{64}", valeur) is not None
+
+def lire_delai_verrouillage(valeur) -> int:
+    """Valide le délai lu dans le JSON ; revient au délai par défaut s'il est absent ou invalide."""
+    if isinstance(valeur, int) and not isinstance(valeur, bool) and 1 <= valeur <= 120:
+        return valeur
+    return DELAI_VERROUILLAGE_DEFAUT
+
 # ==========================================
 # 3. FONCTIONS DE PERSISTANCE DES DONNÉES
 # ==========================================
@@ -130,6 +145,8 @@ def charger_donnees():
             categories = data.get("categories", DEFAULT_CATEGORIES.copy())
             password_enabled = data.get("password_enabled", False)
             app_password = data.get("app_password", "")
+            delai_verrouillage = lire_delai_verrouillage(data.get("delai_verrouillage"))
+            depenses_habituelles = data.get("depenses_habituelles", [])
             
             category_colors = data.get("category_colors", {})
             for cat in categories + ["Virement interne"]:
@@ -143,7 +160,7 @@ def charger_donnees():
             else:
                 df = pd.DataFrame(columns=['ID', 'Date', 'Jour', 'Mois', 'Année', 'Type', 'Compte', 'Compte Cible', 'Catégorie', 'Nom', 'Montant'])
             
-            return comptes, soldes_initiaux, categories, category_colors, df, password_enabled, app_password
+            return comptes, soldes_initiaux, categories, category_colors, df, password_enabled, app_password, delai_verrouillage, depenses_habituelles
         except Exception as e:
             st.error(f"Erreur lors de la lecture des données sauvegardées : {e}")
             
@@ -154,7 +171,9 @@ def charger_donnees():
         DEFAULT_CATEGORY_COLORS.copy(),
         pd.DataFrame(columns=['ID', 'Date', 'Jour', 'Mois', 'Année', 'Type', 'Compte', 'Compte Cible', 'Catégorie', 'Nom', 'Montant']),
         False,
-        ""
+        "",
+        DELAI_VERROUILLAGE_DEFAUT,
+        []
     )
 
 def sauvegarder_donnees():
@@ -177,7 +196,9 @@ def sauvegarder_donnees():
         "category_colors": st.session_state['category_colors'],
         "transactions": trans_list,
         "password_enabled": st.session_state['password_enabled'],
-        "app_password": st.session_state['app_password']
+        "app_password": st.session_state['app_password'],
+        "delai_verrouillage": st.session_state['delai_verrouillage'],
+        "depenses_habituelles": st.session_state['depenses_habituelles']
     }
     
     temp_file = f"{DATA_FILE}.tmp"
@@ -186,6 +207,31 @@ def sauvegarder_donnees():
     
     # Remplacement atomique garanti par le système d'exploitation
     os.replace(temp_file, DATA_FILE)
+
+def ajouter_transaction(date_val, type_trans, compte, compte_cible, categorie, nom, montant):
+    """
+    Point unique de création d'une transaction (formulaires et dépenses habituelles), avec sauvegarde.
+    L'index suit le plus grand index existant : après une suppression, len(df) peut désigner une ligne
+    encore présente et l'écraser.
+    """
+    df_trans = st.session_state['transactions']
+    nouvel_index = 0 if df_trans.empty else int(df_trans.index.max()) + 1
+    nouvel_id = 1 if df_trans.empty else int(df_trans['ID'].max()) + 1
+
+    df_trans.loc[nouvel_index] = {
+        'ID': nouvel_id,
+        'Date': date_val,
+        'Jour': date_val.day,
+        'Mois': date_val.month,
+        'Année': date_val.year,
+        'Type': type_trans,
+        'Compte': compte,
+        'Compte Cible': compte_cible,
+        'Catégorie': categorie,
+        'Nom': nom,
+        'Montant': float(montant)
+    }
+    sauvegarder_donnees()
 
 # ==========================================
 # 4. CALCULS VECTORISÉS (PERFORMANCES PANDAS)
@@ -259,7 +305,7 @@ def calculer_evolution_soldes(df_annee):
 # 5. INITIALISATION DE LA SESSION & AUTH
 # ==========================================
 if 'initialized' not in st.session_state:
-    comptes, soldes_initiaux, categories, category_colors, df, pwd_enabled, pwd = charger_donnees()
+    comptes, soldes_initiaux, categories, category_colors, df, pwd_enabled, pwd, delai_verrouillage, depenses_habituelles = charger_donnees()
     st.session_state['comptes'] = comptes
     st.session_state['soldes_initiaux'] = soldes_initiaux
     st.session_state['categories'] = categories
@@ -267,11 +313,133 @@ if 'initialized' not in st.session_state:
     st.session_state['transactions'] = df
     st.session_state['password_enabled'] = pwd_enabled
     st.session_state['app_password'] = pwd
+    st.session_state['delai_verrouillage'] = delai_verrouillage
+    st.session_state['depenses_habituelles'] = depenses_habituelles
     st.session_state['authenticated'] = False
     st.session_state['initialized'] = True
 
 if 'edit_trans_id' not in st.session_state:
     st.session_state['edit_trans_id'] = None
+
+# Panneau des dépenses habituelles : ouvert ou replié, et formulaire affiché ("nouveau", "modifier", "mois")
+if 'panneau_ouvert' not in st.session_state:
+    st.session_state['panneau_ouvert'] = False
+    st.session_state['panneau_formulaire'] = (None, None)
+
+def verrouiller():
+    """Ferme l'accès : le mot de passe sera redemandé à la prochaine exécution."""
+    st.session_state['authenticated'] = False
+    st.session_state['edit_trans_id'] = None
+
+def session_expiree() -> bool:
+    """Vrai si le délai d'inactivité est dépassé (heure système : le temps de veille du PC compte)."""
+    ecoule = time.time() - st.session_state['derniere_activite']
+    return ecoule >= st.session_state['delai_verrouillage'] * 60
+
+def controler_session():
+    """
+    Contrôle l'expiration AVANT toute action, puis enregistre l'activité.
+    À appeler au début du script et de chaque fragment (un fragment se relance sans le reste du script).
+    """
+    if not st.session_state['password_enabled']:
+        return
+    if st.session_state['authenticated'] and session_expiree():
+        verrouiller()
+    if not st.session_state['authenticated']:
+        st.rerun(scope="app")
+    st.session_state['derniere_activite'] = time.time()
+
+# Détecte l'activité réelle (souris, clavier, tactile) et la signale à Python. À l'expiration, masque
+# aussitôt l'écran et demande le verrouillage. Le contrôle qui fait foi reste controler_session().
+surveillance_inactivite = st.components.v2.component(
+    "surveillance_inactivite",
+    js="""
+    export default function (component) {
+        const { data, parentElement, setTriggerValue } = component;
+        const delai = data.delai * 1000;
+        const pas = Math.min(20000, delai / 4);
+
+        // Conservé entre deux rendus, remis à zéro à chaque connexion
+        if (!window.__inactivite || window.__inactivite.connexion !== data.connexion) {
+            window.__inactivite = { connexion: data.connexion, derniere: Date.now(), signalee: Date.now() };
+        }
+        const etat = window.__inactivite;
+        const arret = new AbortController();
+        let masque = null, demande = 0, x = null, y = null;
+
+        const arreter = () => {
+            arret.abort();
+            clearInterval(minuterie);
+            if (masque) masque.remove();
+        };
+        const verifier = () => {
+            if (!parentElement.isConnected) return arreter();
+            const maintenant = Date.now();
+            if (maintenant - etat.derniere >= delai) {
+                if (!masque) {
+                    masque = document.createElement('div');
+                    masque.textContent = '🔒 Session verrouillée';
+                    masque.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#0E1117;' +
+                        'color:#FFFFFF;display:flex;align-items:center;justify-content:center;font:600 1.4rem sans-serif;';
+                    document.body.appendChild(masque);
+                }
+                // Répété tant que l'écran de connexion n'est pas affiché (ex. reconnexion après une veille)
+                if (maintenant - demande >= 3000) {
+                    demande = maintenant;
+                    setTriggerValue('signal', { type: 'verrouiller', connexion: data.connexion });
+                }
+            } else if (etat.derniere > etat.signalee && maintenant - etat.signalee >= pas) {
+                etat.signalee = maintenant;
+                setTriggerValue('signal', { type: 'activite', connexion: data.connexion });
+            }
+        };
+        const activite = (e) => {
+            if (e.type === 'mousemove' || e.type === 'dragover') {
+                // Le navigateur émet aussi ces événements sans mouvement réel
+                const immobile = x === null || (e.screenX === x && e.screenY === y);
+                x = e.screenX; y = e.screenY;
+                if (immobile) return;
+            }
+            verifier();  // un geste fait après l'expiration ne prolonge pas la session
+            if (!masque) etat.derniere = Date.now();
+        };
+
+        const options = { capture: true, passive: true, signal: arret.signal };
+        ['mousemove', 'dragover', 'pointerdown', 'keydown', 'input', 'wheel', 'touchstart']
+            .forEach((nom) => document.addEventListener(nom, activite, options));
+        document.addEventListener('visibilitychange', verifier, options);
+        window.addEventListener('focus', verifier, options);
+        const minuterie = setInterval(verifier, 1000);
+        verifier();
+
+        return arreter;
+    }
+    """,
+)
+
+@st.fragment
+def surveiller_inactivite():
+    """Reçoit les signaux du navigateur sans relancer toute l'application."""
+    with st.container(key="zone_surveillance"):
+        signal = surveillance_inactivite(
+            key="surveillance_inactivite",
+            data={
+                "delai": st.session_state['delai_verrouillage'] * 60,
+                "connexion": st.session_state['connexion_id'],
+            },
+            on_signal_change=lambda: None,
+            height=1,
+        ).signal
+    # Un signal émis avant la dernière connexion est périmé : il ne doit pas reverrouiller la session
+    if not signal or signal['connexion'] != st.session_state['connexion_id']:
+        return
+    if signal['type'] == "verrouiller":
+        verrouiller()
+        st.rerun(scope="app")
+    controler_session()
+
+if st.session_state['password_enabled'] and st.session_state['authenticated'] and session_expiree():
+    verrouiller()
 
 # Écran de vérification du mot de passe
 if st.session_state['password_enabled'] and not st.session_state['authenticated']:
@@ -289,13 +457,17 @@ if st.session_state['password_enabled'] and not st.session_state['authenticated'
                 hash_input = hacher_mot_de_passe(pwd_input)
                 stored_pwd = st.session_state['app_password']
                 
-                # Vérification hachée (avec rétro-compatibilité en clair si besoin)
-                if hash_input == stored_pwd or pwd_input == stored_pwd:
-                    if pwd_input == stored_pwd:
+                # Le mot de passe en clair n'est accepté que si le JSON contient encore un ancien mot de
+                # passe non haché : le hash lui-même ne doit jamais servir de mot de passe.
+                ancien_en_clair = not est_un_hash(stored_pwd) and pwd_input == stored_pwd
+                if hash_input == stored_pwd or ancien_en_clair:
+                    if ancien_en_clair:
                         # Migration automatique du mot de passe en clair vers hash SHA-256
                         st.session_state['app_password'] = hash_input
                         sauvegarder_donnees()
                     st.session_state['authenticated'] = True
+                    st.session_state['derniere_activite'] = time.time()
+                    st.session_state['connexion_id'] = str(time.time())
                     st.rerun()
                 else:
                     st.error("Mot de passe incorrect.")
@@ -322,6 +494,10 @@ if st.session_state['password_enabled'] and not st.session_state['authenticated'
         width=0,
     )
     st.stop()
+
+if st.session_state['password_enabled']:
+    controler_session()
+    surveiller_inactivite()
 
 # ==========================================
 # 6. ARCHITECTURE MODULAIRE (FONCTIONS PAR ONGLET)
@@ -418,7 +594,7 @@ def afficher_dashboard(df, mois_dict):
                     margin=dict(l=0, r=0, t=10, b=10), 
                     legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0)
                 )
-                st.plotly_chart(fig_pie_mois, use_container_width=True)
+                st.plotly_chart(fig_pie_mois, use_container_width=True, key="graph_depenses_mois")
             else:
                 st.info(f"Aucune dépense en {mois_dict[mois_dash]} {annee_dash}.")
 
@@ -439,7 +615,7 @@ def afficher_dashboard(df, mois_dict):
                     margin=dict(l=0, r=0, t=10, b=10), 
                     legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0)
                 )
-                st.plotly_chart(fig_pie_mois_ent, use_container_width=True)
+                st.plotly_chart(fig_pie_mois_ent, use_container_width=True, key="graph_entrees_mois")
             else:
                 st.info(f"Aucune entrée en {mois_dict[mois_dash]} {annee_dash}.")
 
@@ -478,7 +654,7 @@ def afficher_dashboard(df, mois_dict):
                     margin=dict(l=0, r=0, t=10, b=10), 
                     legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0)
                 )
-                st.plotly_chart(fig_pie_an, use_container_width=True)
+                st.plotly_chart(fig_pie_an, use_container_width=True, key="graph_depenses_annee")
             else:
                 st.info(f"Aucune dépense en {annee_dash}.")
 
@@ -499,7 +675,7 @@ def afficher_dashboard(df, mois_dict):
                     margin=dict(l=0, r=0, t=10, b=10), 
                     legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0)
                 )
-                st.plotly_chart(fig_pie_an_ent, use_container_width=True)
+                st.plotly_chart(fig_pie_an_ent, use_container_width=True, key="graph_entrees_annee")
             else:
                 st.info(f"Aucune entrée en {annee_dash}.")
 
@@ -585,6 +761,264 @@ def afficher_dashboard(df, mois_dict):
                 st.write(f"Aucune entrée d'argent enregistrée en {annee_dash}.")
 
 
+# Cartes à glisser. Le composant est rendu dans la page (sans iframe), ce qui permet de déposer une carte
+# sur les conteneurs "zone_mois_<année>_<mois>_..." de la liste des transactions.
+cartes_habituelles = st.components.v2.component(
+    "cartes_habituelles",
+    html="<div class='cartes'></div>",
+    css="""
+    .cartes { display: flex; flex-direction: column; gap: 6px; font-family: var(--st-font); }
+    .carte {
+        display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: grab;
+        background: #FFFFFF; color: #1E293B; border: 1px solid #E5E7EB; border-left: 4px solid;
+        border-radius: 6px; box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+    }
+    .carte:active { cursor: grabbing; }
+    .texte { flex: 1; min-width: 0; }
+    .nom { font-weight: 600; font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .detail { color: #64748B; font-size: 0.72rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .montant { color: #EF4444; font-weight: bold; font-size: 0.85rem; white-space: nowrap; }
+    button { background: none; border: none; cursor: pointer; padding: 2px; font-size: 0.85rem; border-radius: 4px; }
+    button:hover, button:focus-visible { background: #E2E8F0; }
+    """,
+    js="""
+    export default function (component) {
+        const { data, parentElement, setTriggerValue } = component;
+        const racine = parentElement.querySelector('.cartes');
+        const arret = new AbortController();
+        let enCours = null, zone = null;
+
+        const identifiant = () => Date.now() + '-' + Math.random();
+        const survoler = (nouvelle) => {
+            if (nouvelle === zone) return;
+            zone?.removeAttribute('data-survol');
+            zone = nouvelle;
+            zone?.setAttribute('data-survol', '');
+        };
+        const terminer = () => {
+            survoler(null);
+            enCours = null;
+            document.body.removeAttribute('data-glisser');
+        };
+        const zoneSous = (e) => {
+            const cible = e.target instanceof Element ? e.target : e.target.parentElement;
+            return cible?.closest('[class*="st-key-zone_mois_"]') ?? null;
+        };
+        const element = (balise, classe, texte) => {
+            const el = document.createElement(balise);
+            el.className = classe;
+            el.textContent = texte;
+            return el;
+        };
+
+        racine.replaceChildren(...data.map((d) => {
+            const carte = element('div', 'carte', '');
+            carte.draggable = true;
+            carte.style.borderLeftColor = d.couleur;
+            carte.title = 'Glisser vers un mois';
+            const texte = element('div', 'texte', '');
+            texte.append(element('div', 'nom', d.nom), element('div', 'detail', d.detail));
+            carte.append(texte, element('div', 'montant', d.montant));
+            [['mois', '➕', 'Ajouter au mois…'], ['modifier', '✏️', 'Modifier'], ['supprimer', '🗑️', 'Supprimer']]
+                .forEach(([type, icone, aide]) => {
+                    const bouton = element('button', '', icone);
+                    bouton.title = aide;
+                    bouton.setAttribute('aria-label', aide + ' : ' + d.nom);
+                    bouton.onclick = () => setTriggerValue('action', { uid: identifiant(), type, id: d.id });
+                    carte.append(bouton);
+                });
+            carte.ondragstart = (e) => {
+                enCours = d.id;
+                e.dataTransfer.effectAllowed = 'copy';
+                e.dataTransfer.setData('text/plain', d.nom);
+                document.body.setAttribute('data-glisser', '');
+            };
+            carte.ondragend = terminer;
+            return carte;
+        }));
+
+        ['dragenter', 'dragover'].forEach((nom) => document.addEventListener(nom, (e) => {
+            if (enCours === null) return;
+            survoler(zoneSous(e));
+            if (zone) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+            }
+        }, { signal: arret.signal }));
+        document.addEventListener('drop', (e) => {
+            if (enCours === null) return;
+            e.preventDefault();
+            const mois = zoneSous(e)?.className.match(/st-key-zone_mois_(\\d+)_(\\d+)_/);
+            if (mois) {
+                setTriggerValue('depot', {
+                    uid: identifiant(),
+                    id: enCours, annee: Number(mois[1]), mois: Number(mois[2]),
+                });
+            }
+            terminer();
+        }, { signal: arret.signal });
+
+        return () => { arret.abort(); terminer(); };
+    }
+    """,
+)
+
+def ajouter_habituelle_au_mois(depense, annee, mois, mois_dict):
+    """Crée la transaction du mois à partir d'une dépense habituelle, puis relance l'application."""
+    libelle = f"« {depense['Nom']} »"
+    periode = f"{mois_dict[mois]} {annee}"
+
+    if depense['Compte'] not in st.session_state['comptes']:
+        st.session_state['notification'] = (f"{libelle} non ajoutée : le compte « {depense['Compte']} » n'existe plus. Modifiez la dépense habituelle.", "❌")
+        st.rerun()
+
+    df_trans = st.session_state['transactions']
+    deja_presente = (
+        (df_trans['Type'] == 'Sortie') & (df_trans['Année'] == annee) & (df_trans['Mois'] == mois)
+        & (df_trans['Nom'].astype(str).str.strip().str.casefold() == depense['Nom'].casefold())
+    ).any()
+
+    # Jour inexistant dans le mois (ex : 31 février) : dernier jour du mois
+    jour = min(depense['Jour'], calendar.monthrange(annee, mois)[1])
+    ajouter_transaction(datetime.date(annee, mois, jour), "Sortie", depense['Compte'], None, depense['Catégorie'], depense['Nom'], depense['Montant'])
+
+    if deja_presente:
+        st.session_state['notification'] = (f"{libelle} existait déjà en {periode} : elle y figure maintenant une fois de plus.", "⚠️")
+    else:
+        st.session_state['notification'] = (f"{libelle} ajoutée au {jour:02d}/{mois:02d}/{annee}.", "✅")
+    st.rerun()
+
+def ouvrir_formulaire_habituelle(mode, id_depense=None):
+    st.session_state['panneau_formulaire'] = (mode, id_depense)
+
+def basculer_panneau():
+    st.session_state['panneau_ouvert'] = not st.session_state['panneau_ouvert']
+    ouvrir_formulaire_habituelle(None)
+
+@st.fragment
+def afficher_panneau_habituelles(mois_dict, annees_dispos):
+    """Panneau rétractable, fixé au bord droit de l'onglet Transactions."""
+    controler_session()
+    ouvert = st.session_state['panneau_ouvert']
+    fond = "#F8FAFC" if st.context.theme.type == "light" else "#1A1C24"
+    
+    with st.container(key="panneau_habituelles"):
+        st.markdown(f"""
+        <style>
+            .st-key-panneau_habituelles {{
+                position: fixed; top: 8.5rem; right: 8px; z-index: 100;
+                width: {'330px' if ouvert else 'max-content'};
+                max-height: calc(100vh - 9.5rem); overflow-y: auto;
+                padding: {'10px 14px' if ouvert else '0'};
+                background-color: {fond}; border: 1px solid #E53E3E; border-right: none;
+                border-radius: 8px 0 0 8px; box-shadow: -2px 2px 8px rgba(0,0,0,0.25);
+            }}
+            .st-key-panneau_habituelles > div:has(style) {{ display: none; }}
+            {'[role="tabpanel"]:has(.st-key-panneau_habituelles) { padding-right: 270px; }' if ouvert else ''}
+        </style>
+        """, unsafe_allow_html=True)
+
+        st.button(
+            "🔁 Dépenses habituelles ▶" if ouvert else "◀ 🔁",
+            key="bascule_panneau",
+            help="Replier le panneau" if ouvert else "Afficher les dépenses habituelles",
+            on_click=basculer_panneau,
+            width="stretch"
+        )
+        if not ouvert:
+            return
+
+        depenses = st.session_state['depenses_habituelles']
+        if depenses:
+            st.caption("Glissez une dépense sur un mois de la liste, ou utilisez ➕.")
+            resultat = cartes_habituelles(
+                key="cartes_habituelles",
+                data=[{
+                    "id": d['ID'],
+                    "nom": d['Nom'],
+                    "detail": f"Le {d['Jour']} · {d['Catégorie']} · {d['Compte']}",
+                    "montant": f"{d['Montant']:.2f} €",
+                    "couleur": st.session_state['category_colors'].get(d['Catégorie'], "#3B82F6"),
+                } for d in depenses],
+                on_action_change=lambda: None,
+                on_depot_change=lambda: None,
+            )
+
+            # L'identifiant unique de chaque geste évite de le traiter deux fois si Streamlit relance le script
+            depot = resultat.depot
+            if depot and depot['uid'] != st.session_state.get('dernier_depot'):
+                st.session_state['dernier_depot'] = depot['uid']
+                depense = next((d for d in depenses if d['ID'] == depot['id']), None)
+                if depense:
+                    ajouter_habituelle_au_mois(depense, depot['annee'], depot['mois'], mois_dict)
+
+            action = resultat.action
+            if action and action['uid'] == st.session_state.get('derniere_action'):
+                action = None
+            if action:
+                st.session_state['derniere_action'] = action['uid']
+            if action and action['type'] == "supprimer":
+                st.session_state['depenses_habituelles'] = [d for d in depenses if d['ID'] != action['id']]
+                ouvrir_formulaire_habituelle(None)
+                sauvegarder_donnees()
+                st.session_state['notification'] = ("Dépense habituelle supprimée !", "🗑️")
+                st.rerun()
+            elif action:
+                ouvrir_formulaire_habituelle(action['type'], action['id'])
+        else:
+            st.caption("Enregistrez ici vos dépenses mensuelles, puis glissez-les sur un mois de la liste.")
+
+        mode, id_depense = st.session_state['panneau_formulaire']
+        depense = next((d for d in depenses if d['ID'] == id_depense), None)
+
+        if mode == "mois" and depense:
+            aujourd_hui = datetime.date.today()
+            with st.form(f"form_hab_mois_{id_depense}"):
+                st.markdown(f"**Ajouter « {depense['Nom']} » au mois…**")
+                mois = st.selectbox("Mois", list(mois_dict.keys()), format_func=lambda x: mois_dict[x], index=aujourd_hui.month - 1)
+                annee = st.selectbox("Année", annees_dispos, index=annees_dispos.index(aujourd_hui.year))
+                if st.form_submit_button("➕ Ajouter", width="stretch"):
+                    ouvrir_formulaire_habituelle(None)
+                    ajouter_habituelle_au_mois(depense, annee, mois, mois_dict)
+                st.form_submit_button("❌ Annuler", on_click=ouvrir_formulaire_habituelle, args=(None,), width="stretch")
+
+        elif mode == "nouveau" or (mode == "modifier" and depense):
+            comptes = st.session_state['comptes']
+            categories = st.session_state['categories']
+            valeurs = depense or {}
+            with st.form(f"form_hab_{mode}_{id_depense}"):
+                st.markdown("**Modifier la dépense habituelle**" if depense else "**Nouvelle dépense habituelle**")
+                nom = st.text_input("Nom", value=valeurs.get('Nom', ""))
+                montant = st.number_input("Montant (€)", min_value=0.01, step=1.0, value=valeurs.get('Montant', 0.01))
+                categorie = st.selectbox("Catégorie", categories, index=categories.index(valeurs['Catégorie']) if valeurs.get('Catégorie') in categories else 0)
+                compte = st.selectbox("Compte", comptes, index=comptes.index(valeurs['Compte']) if valeurs.get('Compte') in comptes else 0)
+                jour = st.number_input("Jour du mois", min_value=1, max_value=31, value=valeurs.get('Jour', 1))
+                
+                if st.form_submit_button("💾 Enregistrer", width="stretch"):
+                    if not nom.strip():
+                        st.error("Le nom est obligatoire.")
+                    else:
+                        nouvelle = {
+                            'ID': depense['ID'] if depense else max((d['ID'] for d in depenses), default=0) + 1,
+                            'Nom': nom.strip(),
+                            'Montant': float(montant),
+                            'Catégorie': categorie,
+                            'Compte': compte,
+                            'Jour': int(jour)
+                        }
+                        if depense:
+                            st.session_state['depenses_habituelles'] = [nouvelle if d['ID'] == id_depense else d for d in depenses]
+                        else:
+                            st.session_state['depenses_habituelles'] = depenses + [nouvelle]
+                        ouvrir_formulaire_habituelle(None)
+                        sauvegarder_donnees()
+                        st.session_state['notification'] = ("Dépense habituelle enregistrée !", "✅")
+                        st.rerun()
+                st.form_submit_button("❌ Annuler", on_click=ouvrir_formulaire_habituelle, args=(None,), width="stretch")
+        else:
+            st.button("➕ Nouvelle dépense habituelle", on_click=ouvrir_formulaire_habituelle, args=("nouveau",), width="stretch")
+
+
 def afficher_transactions(df, mois_dict):
     """[OPTIMISATION MODULARITÉ] Logique de gestion des Transactions."""
     st.markdown("<h2 style='margin-top: -15px; margin-bottom: 8px;'>📝 Mes Transactions</h2>", unsafe_allow_html=True)
@@ -636,24 +1070,7 @@ def afficher_transactions(df, mois_dict):
             if submit_btn:
                 try:
                     date_val = datetime.date(annee_saisie, mois_choisi_num, int(jour))
-                    nouveau_id = 1 if st.session_state['transactions'].empty else int(st.session_state['transactions']['ID'].max()) + 1
-                    
-                    nouvelle_ligne = {
-                        'ID': nouveau_id,
-                        'Date': date_val,
-                        'Jour': int(jour),
-                        'Mois': mois_choisi_num,
-                        'Année': annee_saisie,
-                        'Type': type_trans,
-                        'Compte': compte,
-                        'Compte Cible': None,
-                        'Catégorie': categorie,
-                        'Nom': nom,
-                        'Montant': float(montant)
-                    }
-                    
-                    st.session_state['transactions'].loc[len(st.session_state['transactions'])] = nouvelle_ligne
-                    sauvegarder_donnees()
+                    ajouter_transaction(date_val, type_trans, compte, None, categorie, nom, montant)
                     st.success("Transaction enregistrée et sauvegardée !")
                     st.rerun()
                 except ValueError:
@@ -685,24 +1102,7 @@ def afficher_transactions(df, mois_dict):
                 else:
                     try:
                         date_val_t = datetime.date(annee_saisie_t, mois_choisi_num_t, int(jour_t))
-                        nouveau_id_t = 1 if st.session_state['transactions'].empty else int(st.session_state['transactions']['ID'].max()) + 1
-                        
-                        nouvelle_ligne_t = {
-                            'ID': nouveau_id_t,
-                            'Date': date_val_t,
-                            'Jour': int(jour_t),
-                            'Mois': mois_choisi_num_t,
-                            'Année': annee_saisie_t,
-                            'Type': "Transfert",
-                            'Compte': compte_source,
-                            'Compte Cible': compte_cible,
-                            'Catégorie': "Virement interne",
-                            'Nom': nom_t,
-                            'Montant': float(montant_t)
-                        }
-                        
-                        st.session_state['transactions'].loc[len(st.session_state['transactions'])] = nouvelle_ligne_t
-                        sauvegarder_donnees()
+                        ajouter_transaction(date_val_t, "Transfert", compte_source, compte_cible, "Virement interne", nom_t, montant_t)
                         st.success("Transfert enregistré et sauvegardé !")
                         st.rerun()
                     except ValueError:
@@ -782,6 +1182,24 @@ def afficher_transactions(df, mois_dict):
     </div>
     """, unsafe_allow_html=True)
 
+    def titre_mois(annee, mois):
+        st.markdown(f"<h3 style='margin-top: 20px; margin-bottom: 6px; color: #E53E3E; border-bottom: 1px solid #E53E3E; padding-bottom: 2px;'>📅 {mois_dict[mois]} {annee}</h3>", unsafe_allow_html=True)
+
+    # Le mois suivant et le mois en cours restent disponibles pour un dépôt même sans transaction
+    aujourd_hui = datetime.date.today()
+    mois_suivant = aujourd_hui.replace(day=1) + datetime.timedelta(days=32)
+    mois_affiches = set(zip(df_filtered['Année'], df_filtered['Mois']))
+    for d in (mois_suivant, aujourd_hui):
+        if (d.year, d.month) not in mois_affiches:
+            with st.container(key=f"zone_mois_{d.year}_{d.month}_vide"):
+                titre_mois(d.year, d.month)
+                df_trans = st.session_state['transactions']
+                nb_masquees = ((df_trans['Année'] == d.year) & (df_trans['Mois'] == d.month)).sum()
+                if nb_masquees:
+                    st.caption(f"{nb_masquees} transaction(s) masquée(s) par les filtres. Glissez ici une dépense habituelle.")
+                else:
+                    st.caption("Aucune transaction. Glissez ici une dépense habituelle.")
+
     if df_filtered.empty:
         st.info("Aucune transaction ne correspond aux critères de recherche actuels.")
     else:
@@ -792,89 +1210,94 @@ def afficher_transactions(df, mois_dict):
             
             if month_key != current_month_key:
                 current_month_key = month_key
-                st.markdown(f"<h3 style='margin-top: 20px; margin-bottom: 6px; color: #E53E3E; border-bottom: 1px solid #E53E3E; padding-bottom: 2px;'>📅 {mois_dict[row['Mois']]} {row['Année']}</h3>", unsafe_allow_html=True)
+                zone_mois = st.container(key=f"zone_mois_{row['Année']}_{row['Mois']}_{idx}")
+                with zone_mois:
+                    titre_mois(row['Année'], row['Mois'])
                 
-                h_col1, h_col2, h_col3, h_col4, h_col5, h_col6, h_col7 = st.columns([1.2, 1.2, 2.5, 2, 2.5, 1.5, 1.0])
-                h_col1.markdown("**Date**")
-                h_col2.markdown("**Type**")
-                h_col3.markdown("**Compte(s)**")
-                h_col4.markdown("**Catégorie**")
-                h_col5.markdown("**Nom**")
-                h_col6.markdown("**Montant**")
-                h_col7.markdown("**Action**")
-                st.markdown("<hr style='margin: 0.2rem 0; border-color: #E5E7EB;'>", unsafe_allow_html=True)
+                    h_col1, h_col2, h_col3, h_col4, h_col5, h_col6, h_col7 = st.columns([1.2, 1.2, 2.5, 2, 2.5, 1.5, 1.0])
+                    h_col1.markdown("**Date**")
+                    h_col2.markdown("**Type**")
+                    h_col3.markdown("**Compte(s)**")
+                    h_col4.markdown("**Catégorie**")
+                    h_col5.markdown("**Nom**")
+                    h_col6.markdown("**Montant**")
+                    h_col7.markdown("**Action**")
+                    st.markdown("<hr style='margin: 0.2rem 0; border-color: #E5E7EB;'>", unsafe_allow_html=True)
 
-            if st.session_state.get('edit_trans_id') == row['ID']:
-                with st.form(key=f"edit_form_{row['ID']}"):
-                    st.markdown("**Modifier la transaction**")
-                    ec1, ec2, ec3 = st.columns(3)
-                    new_date = ec1.date_input("Date", value=row['Date'])
-                    new_type = ec2.selectbox("Type", ["Entrée", "Sortie", "Transfert"], index=["Entrée", "Sortie", "Transfert"].index(row['Type']))
-                    new_montant = ec3.number_input("Montant (€)", value=float(row['Montant']), min_value=0.01)
+            with zone_mois:
+                if st.session_state.get('edit_trans_id') == row['ID']:
+                    with st.form(key=f"edit_form_{row['ID']}"):
+                        st.markdown("**Modifier la transaction**")
+                        ec1, ec2, ec3 = st.columns(3)
+                        new_date = ec1.date_input("Date", value=row['Date'])
+                        new_type = ec2.selectbox("Type", ["Entrée", "Sortie", "Transfert"], index=["Entrée", "Sortie", "Transfert"].index(row['Type']))
+                        new_montant = ec3.number_input("Montant (€)", value=float(row['Montant']), min_value=0.01)
 
-                    ec4, ec5, ec6 = st.columns(3)
-                    new_compte = ec4.selectbox("Compte", st.session_state['comptes'], index=st.session_state['comptes'].index(row['Compte']) if row['Compte'] in st.session_state['comptes'] else 0)
+                        ec4, ec5, ec6 = st.columns(3)
+                        new_compte = ec4.selectbox("Compte", st.session_state['comptes'], index=st.session_state['comptes'].index(row['Compte']) if row['Compte'] in st.session_state['comptes'] else 0)
                     
-                    if new_type == "Transfert":
-                        default_cible = st.session_state['comptes'].index(row['Compte Cible']) if row['Compte Cible'] in st.session_state['comptes'] else 0
-                        new_compte_cible = ec5.selectbox("Compte d'arrivée", st.session_state['comptes'], index=default_cible)
-                        new_cat = "Virement interne"
-                    else:
-                        new_compte_cible = None
-                        new_cat = ec5.selectbox("Catégorie", st.session_state['categories'], index=st.session_state['categories'].index(row['Catégorie']) if row['Catégorie'] in st.session_state['categories'] else 0)
+                        if new_type == "Transfert":
+                            default_cible = st.session_state['comptes'].index(row['Compte Cible']) if row['Compte Cible'] in st.session_state['comptes'] else 0
+                            new_compte_cible = ec5.selectbox("Compte d'arrivée", st.session_state['comptes'], index=default_cible)
+                            new_cat = "Virement interne"
+                        else:
+                            new_compte_cible = None
+                            new_cat = ec5.selectbox("Catégorie", st.session_state['categories'], index=st.session_state['categories'].index(row['Catégorie']) if row['Catégorie'] in st.session_state['categories'] else 0)
                     
-                    new_nom = ec6.text_input("Nom", value=row['Nom'])
+                        new_nom = ec6.text_input("Nom", value=row['Nom'])
 
-                    col_b1, col_b2 = st.columns(2)
-                    if col_b1.form_submit_button("✅ Enregistrer"):
-                        idx_to_update = st.session_state['transactions'].index[st.session_state['transactions']['ID'] == row['ID']].tolist()[0]
-                        st.session_state['transactions'].at[idx_to_update, 'Date'] = new_date
-                        st.session_state['transactions'].at[idx_to_update, 'Jour'] = new_date.day
-                        st.session_state['transactions'].at[idx_to_update, 'Mois'] = new_date.month
-                        st.session_state['transactions'].at[idx_to_update, 'Année'] = new_date.year
-                        st.session_state['transactions'].at[idx_to_update, 'Type'] = new_type
-                        st.session_state['transactions'].at[idx_to_update, 'Compte'] = new_compte
-                        st.session_state['transactions'].at[idx_to_update, 'Compte Cible'] = new_compte_cible
-                        st.session_state['transactions'].at[idx_to_update, 'Catégorie'] = new_cat
-                        st.session_state['transactions'].at[idx_to_update, 'Nom'] = new_nom
-                        st.session_state['transactions'].at[idx_to_update, 'Montant'] = new_montant
-                        st.session_state['edit_trans_id'] = None
-                        sauvegarder_donnees()
-                        st.rerun()
-                    if col_b2.form_submit_button("❌ Annuler"):
-                        st.session_state['edit_trans_id'] = None
-                        st.rerun()
-            else:
-                c1, c2, c3, c4, c5, c6, c7, c8 = st.columns([1.2, 1.2, 2.5, 2, 2.5, 1.5, 0.5, 0.5])
-                c1.write(f"{row['Jour']:02d}/{row['Mois']:02d}/{row['Année']}")
-                
-                color_type = "#EF4444" if row['Type'] == 'Sortie' else ("#22C55E" if row['Type'] == 'Entrée' else "#3B82F6")
-                c2.markdown(f"<span style='color:{color_type}; font-weight:bold;'>{row['Type']}</span>", unsafe_allow_html=True)
-                
-                if row['Type'] == 'Transfert':
-                    c3.write(f"De: **{row['Compte']}** ➔ Vers: **{row['Compte Cible']}**")
+                        col_b1, col_b2 = st.columns(2)
+                        if col_b1.form_submit_button("✅ Enregistrer"):
+                            idx_to_update = st.session_state['transactions'].index[st.session_state['transactions']['ID'] == row['ID']].tolist()[0]
+                            st.session_state['transactions'].at[idx_to_update, 'Date'] = new_date
+                            st.session_state['transactions'].at[idx_to_update, 'Jour'] = new_date.day
+                            st.session_state['transactions'].at[idx_to_update, 'Mois'] = new_date.month
+                            st.session_state['transactions'].at[idx_to_update, 'Année'] = new_date.year
+                            st.session_state['transactions'].at[idx_to_update, 'Type'] = new_type
+                            st.session_state['transactions'].at[idx_to_update, 'Compte'] = new_compte
+                            st.session_state['transactions'].at[idx_to_update, 'Compte Cible'] = new_compte_cible
+                            st.session_state['transactions'].at[idx_to_update, 'Catégorie'] = new_cat
+                            st.session_state['transactions'].at[idx_to_update, 'Nom'] = new_nom
+                            st.session_state['transactions'].at[idx_to_update, 'Montant'] = new_montant
+                            st.session_state['edit_trans_id'] = None
+                            sauvegarder_donnees()
+                            st.rerun()
+                        if col_b2.form_submit_button("❌ Annuler"):
+                            st.session_state['edit_trans_id'] = None
+                            st.rerun()
                 else:
-                    c3.write(f"{row['Compte']}")
+                    c1, c2, c3, c4, c5, c6, c7, c8 = st.columns([1.2, 1.2, 2.5, 2, 2.5, 1.5, 0.5, 0.5])
+                    c1.write(f"{row['Jour']:02d}/{row['Mois']:02d}/{row['Année']}")
+                
+                    color_type = "#EF4444" if row['Type'] == 'Sortie' else ("#22C55E" if row['Type'] == 'Entrée' else "#3B82F6")
+                    c2.markdown(f"<span style='color:{color_type}; font-weight:bold;'>{row['Type']}</span>", unsafe_allow_html=True)
+                
+                    if row['Type'] == 'Transfert':
+                        c3.write(f"De: **{row['Compte']}** ➔ Vers: **{row['Compte Cible']}**")
+                    else:
+                        c3.write(f"{row['Compte']}")
                     
-                cat_color = st.session_state['category_colors'].get(row['Catégorie'], "#FFFFFF")
-                c4.markdown(f"<span style='color:{cat_color}; font-weight:bold;'>{row['Catégorie']}</span>", unsafe_allow_html=True)
+                    cat_color = st.session_state['category_colors'].get(row['Catégorie'], "#FFFFFF")
+                    c4.markdown(f"<span style='color:{cat_color}; font-weight:bold;'>{row['Catégorie']}</span>", unsafe_allow_html=True)
                 
-                c5.write(row['Nom'])
+                    c5.write(row['Nom'])
                 
-                prefix_signe = "-" if row['Type'] == 'Sortie' else ("+" if row['Type'] == 'Entrée' else "")
-                c6.markdown(f"<span style='color:{color_type}; font-weight:bold;'>{prefix_signe}{row['Montant']:.2f} €</span>", unsafe_allow_html=True)
+                    prefix_signe = "-" if row['Type'] == 'Sortie' else ("+" if row['Type'] == 'Entrée' else "")
+                    c6.markdown(f"<span style='color:{color_type}; font-weight:bold;'>{prefix_signe}{row['Montant']:.2f} €</span>", unsafe_allow_html=True)
                 
-                if c7.button("✏️", key=f"edit_{row['ID']}", help="Modifier cette transaction"):
-                    st.session_state['edit_trans_id'] = row['ID']
-                    st.rerun()
+                    if c7.button("✏️", key=f"edit_{row['ID']}", help="Modifier cette transaction"):
+                        st.session_state['edit_trans_id'] = row['ID']
+                        st.rerun()
                 
-                if c8.button("🗑️", key=f"del_{row['ID']}", help="Supprimer cette transaction"):
-                    st.session_state['transactions'] = st.session_state['transactions'][
-                        st.session_state['transactions']['ID'] != row['ID']
-                    ]
-                    sauvegarder_donnees()
-                    st.toast("Transaction supprimée !")
-                    st.rerun()
+                    if c8.button("🗑️", key=f"del_{row['ID']}", help="Supprimer cette transaction"):
+                        st.session_state['transactions'] = st.session_state['transactions'][
+                            st.session_state['transactions']['ID'] != row['ID']
+                        ]
+                        sauvegarder_donnees()
+                        st.toast("Transaction supprimée !")
+                        st.rerun()
+
+    afficher_panneau_habituelles(mois_dict, annees_dispos)
 
 
 def afficher_parametres():
@@ -897,6 +1320,19 @@ def afficher_parametres():
                     st.session_state['app_password'] = hacher_mot_de_passe(new_pwd)
                     sauvegarder_donnees()
                     st.success("Mot de passe mis à jour et haché en sécurité SHA-256 !")
+        with col_pwd_2:
+            nouveau_delai = st.number_input(
+                "Verrouiller après (minutes d'inactivité)",
+                min_value=1,
+                max_value=120,
+                value=st.session_state['delai_verrouillage'],
+                step=1
+            )
+            if nouveau_delai != st.session_state['delai_verrouillage']:
+                st.session_state['delai_verrouillage'] = nouveau_delai
+                sauvegarder_donnees()
+                st.toast("Délai de verrouillage mis à jour !")
+                st.rerun()
     else:
         if st.session_state.get('password_enabled', False):
             if st.button("🔓 Désactiver la protection (Sauvegarder)"):
@@ -1044,13 +1480,25 @@ def afficher_parametres():
 # ==========================================
 # 7. EXÉCUTION DE L'APPLICATION
 # ==========================================
-st.title("💰 Mon Gestionnaire de Finances")
+if st.session_state['password_enabled']:
+    col_titre, col_verrou = st.columns([7, 1], vertical_alignment="bottom")
+    col_titre.title("💰 Mon Gestionnaire de Finances")
+    if col_verrou.button("🔒 Verrouiller", width="stretch"):
+        verrouiller()
+        st.rerun()
+else:
+    st.title("💰 Mon Gestionnaire de Finances")
 
 df = st.session_state['transactions']
 mois_dict = {
     1: "Janvier", 2: "Février", 3: "Mars", 4: "Avril", 5: "Mai", 6: "Juin", 
     7: "Juillet", 8: "Août", 9: "Septembre", 10: "Octobre", 11: "Novembre", 12: "Décembre"
 }
+
+# Message laissé par l'action précédente (affiché ici pour survivre au st.rerun())
+if 'notification' in st.session_state:
+    message, icone = st.session_state.pop('notification')
+    st.toast(message, icon=icone)
 
 # Rendu de la barre d'onglets principale
 tab1, tab2, tab3 = st.tabs(["📊 Dashboard", "📝 Transactions", "⚙️ Paramètres"])

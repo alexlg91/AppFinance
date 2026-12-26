@@ -1,8 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 datas = [('app.py', '.')]
 datas += copy_metadata('streamlit')
+datas += collect_data_files('streamlit')
 
 
 a = Analysis(
@@ -10,7 +11,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=collect_submodules('streamlit') + ['pandas', 'plotly.express'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
